@@ -34,14 +34,21 @@ async function runBoundedAgentLoop({
     budget.recordTurn(phase);
     turns += 1;
 
+    const isFinalExploreTurn = phase === "explore"
+      && Number.isFinite(budget.limits?.maxExploreTurns)
+      && budget.limits.maxExploreTurns > 1
+      && allowance.snapshot.exploreTurns + 1 >= budget.limits.maxExploreTurns;
     const preparedMessages = [
       { role: "system", content: SYSTEM_PREFIX },
       ...maskAgedToolMessages(messages),
+      ...(isFinalExploreTurn
+        ? [{ role: "user", content: "Final read-only exploration turn: stop calling tools now and return your final evidence-based AgentPlan JSON immediately." }]
+        : []),
     ];
     const turn = await modelClient.completeTurn({
       messages: preparedMessages,
-      tools: toolRuntime.getToolSchemas(),
-      toolChoice: "auto",
+      tools: isFinalExploreTurn ? undefined : toolRuntime.getToolSchemas(),
+      toolChoice: isFinalExploreTurn ? undefined : "auto",
       signal,
     });
     if (signal?.aborted) return cancelledResult(turns);

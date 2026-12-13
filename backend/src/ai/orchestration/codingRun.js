@@ -87,7 +87,7 @@ function createCodingRunExecutor({
         role: "user",
         content: [
           "Explore this real isolated repository and return an evidence-based AgentPlan as JSON with summary, steps, candidateFiles, verificationStrategy, and risks.",
-          "Do not make changes during exploration. Skill hints are advisory and may be empty.",
+          `Do not make changes during exploration. You have at most ${budget.limits.maxExploreTurns} explore turns; stop calling tools and return the JSON plan once you have inspected the key target files (usually 2-3 turns). Skill hints are advisory and may be empty.`,
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Compact repository map:\n${repoMap.text}`,
           `Baseline verification:\n${JSON.stringify(baselineReceipt)}`,

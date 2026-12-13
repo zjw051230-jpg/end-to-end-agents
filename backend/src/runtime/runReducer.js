@@ -99,7 +99,13 @@ function reduceEvent(current, event, payload) {
       };
     case "model.completed":
       if (!current) return current;
-      return { ...current, usage: addUsage(current.usage, payload.usage || payload) };
+      return {
+        ...current,
+        usage: addUsage(current.usage, {
+          ...(payload.usage || payload),
+          latencyMs: payload.latencyMs ?? payload.usage?.latencyMs ?? 0,
+        }),
+      };
     case "tool.started":
     case "tool.completed":
       if (!current) return current;

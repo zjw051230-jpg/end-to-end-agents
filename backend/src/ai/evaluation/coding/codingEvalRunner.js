@@ -13,10 +13,10 @@ const { aggregateEvalMetrics } = require("./metrics");
 const { getCodingEvalTasks } = require("./taskManifest");
 
 const LIVE_DEFAULT_BUDGETS = Object.freeze({
-  maxTurns: 24,
+  maxTurns: 30,
   maxExploreTurns: 6,
-  maxToolCalls: 50,
-  maxRepairRounds: 3,
+  maxToolCalls: 80,
+  maxRepairRounds: 4,
   maxDurationMs: 240000,
 });
 
