@@ -1,0 +1,156 @@
+const { withRetry } = require("./retryPolicy");
+const { normalizeAssistantMessage, normalizeUsage } = require("./messageCodec");
+
+function createModelError(message, code, cause) {
+  const error = new Error(message, cause ? { cause } : undefined);
+  error.code = code;
+  return error;
+}
+
+function parseRetryAfter(response) {
+  const value = response?.headers?.get?.("Retry-After");
+  if (value == null || !String(value).trim()) return undefined;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
+}
+
+function createOpenAICompatibleProvider({
+  apiKey,
+  model,
+  baseUrl,
+  fetchImpl = globalThis.fetch,
+  defaultTimeoutMs = 60000,
+  maxRetries = 2,
+  sleepImpl,
+  providerName = "openai-compatible",
+} = {}) {
+  async function completeTurn({
+    messages,
+    tools,
+    toolChoice,
+    temperature = 0.1,
+    maxTokens,
+    signal,
+    timeoutMs,
+    onRetry,
+  } = {}) {
+    if (!apiKey || !model || !baseUrl) {
+      return {
+        configured: false,
+        provider: providerName,
+        model: model || "",
+        finishReason: "unconfigured",
+        assistantMessage: {
+          role: "assistant",
+          content: "LLM_API_KEY, LLM_MODEL, or LLM_BASE_URL is not configured.",
+        },
+        usage: null,
+        latencyMs: 0,
+        retryCount: 0,
+      };
+    }
+
+    if (typeof fetchImpl !== "function") throw new TypeError("fetchImpl must be a function.");
+
+    const body = { model, messages, temperature };
+    const hasTools = Array.isArray(tools) && tools.length > 0;
+    if (hasTools) body.tools = tools;
+    if (toolChoice !== undefined) body.tool_choice = toolChoice;
+    else if (hasTools) body.tool_choice = "auto";
+    if (maxTokens !== undefined) body.max_tokens = maxTokens;
+
+    const startedAt = Date.now();
+    const effectiveTimeoutMs = timeoutMs ?? defaultTimeoutMs;
+    const { value: payload, retryCount } = await withRetry(async () => {
+      if (signal?.aborted) throw createModelError("Model request was aborted by the caller.", "MODEL_ABORTED", signal.reason);
+
+      const controller = new AbortController();
+      let timeoutHandle;
+      let abortKind = null;
+      let onCallerAbort;
+      let rejectAbort;
+      const abortPromise = new Promise((_, reject) => {
+        rejectAbort = reject;
+      });
+      const abortRequest = (kind, error) => {
+        if (abortKind) return;
+        abortKind = kind;
+        controller.abort(error);
+        rejectAbort(error);
+      };
+
+      if (signal) {
+        onCallerAbort = () => abortRequest(
+          "caller",
+          createModelError("Model request was aborted by the caller.", "MODEL_ABORTED", signal.reason),
+        );
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      if (Number.isFinite(Number(effectiveTimeoutMs)) && Number(effectiveTimeoutMs) >= 0) {
+        timeoutHandle = setTimeout(() => abortRequest(
+          "timeout",
+          createModelError(`Model request timed out after ${Number(effectiveTimeoutMs)} ms.`, "MODEL_TIMEOUT"),
+        ), Number(effectiveTimeoutMs));
+      }
+
+      try {
+        const requestPromise = (async () => {
+          const response = await fetchImpl(`${String(baseUrl).replace(/\/$/, "")}/chat/completions`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+
+          let responsePayload = null;
+          try {
+            responsePayload = await response.json();
+          } catch {
+            responsePayload = null;
+          }
+
+          if (!response.ok) {
+            const details = responsePayload?.error?.message || response.statusText || `HTTP ${response.status}`;
+            const error = new Error(`Model request failed (${response.status}): ${details}`);
+            error.status = response.status;
+            error.code = responsePayload?.error?.code;
+            error.retryAfterMs = parseRetryAfter(response);
+            throw error;
+          }
+          return responsePayload || {};
+        })();
+        return await Promise.race([requestPromise, abortPromise]);
+      } catch (error) {
+        if (abortKind === "caller" || signal?.aborted) {
+          throw createModelError("Model request was aborted by the caller.", "MODEL_ABORTED", signal?.reason || error);
+        }
+        if (abortKind === "timeout") {
+          throw createModelError(`Model request timed out after ${Number(effectiveTimeoutMs)} ms.`, "MODEL_TIMEOUT", error);
+        }
+        throw error;
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (signal && onCallerAbort) signal.removeEventListener("abort", onCallerAbort);
+      }
+    }, { maxRetries, sleepImpl, signal, onRetry });
+
+    const choice = payload?.choices?.[0];
+    return {
+      configured: true,
+      provider: providerName,
+      model: payload?.model || model,
+      assistantMessage: normalizeAssistantMessage(choice?.message),
+      finishReason: choice?.finish_reason || "stop",
+      usage: normalizeUsage(payload?.usage),
+      latencyMs: Date.now() - startedAt,
+      retryCount,
+    };
+  }
+
+  return { providerName, model, completeTurn };
+}
+
+module.exports = { createOpenAICompatibleProvider };

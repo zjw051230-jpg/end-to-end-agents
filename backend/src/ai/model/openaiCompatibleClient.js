@@ -1,39 +1,35 @@
-async function chatCompletion({ ark, messages, temperature = 0.2 }) {
-  const configured = Boolean(ark?.apiKey && ark?.model && ark?.baseUrl);
+const { createOpenAICompatibleProvider } = require("./openaiCompatibleProvider");
+
+async function chatCompletion({ ark, llm, messages, temperature = 0.2, fetchImpl } = {}) {
+  const selectedConfig = [llm, ark].find((candidate) => (
+    candidate?.apiKey && candidate?.model && candidate?.baseUrl
+  )) || llm || ark || {};
+  const configured = Boolean(selectedConfig.apiKey && selectedConfig.model && selectedConfig.baseUrl);
   if (!configured) {
     return {
       configured: false,
-      content: "ARK_API_KEY or ARK_MODEL is not configured.",
+      content: ark || !llm
+        ? "ARK_API_KEY or ARK_MODEL is not configured."
+        : "LLM_API_KEY, LLM_MODEL, or LLM_BASE_URL is not configured.",
       usage: null,
       latencyMs: 0,
     };
   }
 
-  const startedAt = Date.now();
-  const response = await fetch(`${ark.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${ark.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: ark.model,
-      messages,
-      temperature,
-    }),
+  const provider = createOpenAICompatibleProvider({
+    apiKey: selectedConfig.apiKey,
+    model: selectedConfig.model,
+    baseUrl: selectedConfig.baseUrl,
+    fetchImpl,
+    maxRetries: 0,
+    providerName: selectedConfig.provider || "openai-compatible",
   });
-
-  const payload = await response.json();
-  if (!response.ok) {
-    const message = payload?.error?.message || response.statusText;
-    throw new Error(`Model request failed: ${message}`);
-  }
-
+  const turn = await provider.completeTurn({ messages, temperature });
   return {
-    configured: true,
-    content: payload.choices?.[0]?.message?.content || "",
-    usage: payload.usage || null,
-    latencyMs: Date.now() - startedAt,
+    configured: turn.configured,
+    content: turn.assistantMessage?.content ?? "",
+    usage: turn.usage,
+    latencyMs: turn.latencyMs,
   };
 }
 
