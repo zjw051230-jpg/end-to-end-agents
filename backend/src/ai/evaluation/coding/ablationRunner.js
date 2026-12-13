@@ -30,6 +30,7 @@ async function runAblationSuite({
   modelClient,
   scriptedProvidersByArmAndTask = {},
   budgets = {},
+  memoryEnabled = false,
   keepWorkspaces = false,
   outFile,
 } = {}) {
@@ -38,11 +39,13 @@ async function runAblationSuite({
     throw new TypeError("arms must contain one or more unique supported ablation arms");
   }
   if (!Number.isInteger(trials) || trials < 1) throw new TypeError("trials must be a positive integer");
+  if (memoryEnabled === true) throw new TypeError("memoryEnabled must be false for ablation comparisons; cross-task memory is disabled by default for benchmark cleanliness");
 
   const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
   const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
   const suiteModelClient = modelClient || (mode === "live" ? createModelClient({ config: runtimeConfig }) : undefined);
   const tasks = getCodingEvalTasks(taskIds);
+  if (mode === "scripted") validateScriptedProviders({ arms, tasks, trials, scriptedProvidersByArmAndTask, modelClient });
   const taskIdsResolved = tasks.map((task) => task.id);
   const startedAt = new Date().toISOString();
   const evaluationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "coding-eval-ablation-"));
@@ -81,13 +84,22 @@ async function runAblationSuite({
               mode,
               modelClient: suiteModelClient,
               scriptedProvider: provider,
-              budgets: { ...effectiveBudgets, ...(task.budgets || {}) },
+              budgets: { ...effectiveBudgets, ...(task.budgets || {}), ...(budgets || {}) },
               keepWorkspaces: keepWorkspaces === true,
               evaluationRoot: path.join(evaluationRoot, "runs"),
               secrets,
               workspaceManager: sharedWorkspaceManager,
               runTag,
             });
+            result.internalStatus = result.status;
+            result.internalVerified = result.verified === true;
+            result.receiptValid = result.latestVerificationReceipt?.passed === true;
+            result.publicPassed = result.publicRegression?.passed === true;
+            result.hiddenPassed = result.hiddenAcceptance?.passed === true;
+            result.verified = result.publicPassed;
+            result.accepted = result.hiddenPassed;
+            result.passed = result.publicPassed && result.hiddenPassed;
+            result.status = result.passed ? "verified" : result.internalVerified ? "evaluated" : "failed";
           } else {
             result = await runSimpleArmTrial({
               arm,
@@ -99,7 +111,7 @@ async function runAblationSuite({
               modelClient: suiteModelClient,
               scriptedProvider,
               mode,
-              budgets: { ...effectiveBudgets, ...(task.budgets || {}) },
+              budgets: { ...effectiveBudgets, ...(task.budgets || {}), ...(budgets || {}) },
               runTag,
               keepWorkspaces: keepWorkspaces === true,
               secrets,
@@ -158,6 +170,7 @@ async function runAblationSuite({
     taskIds: taskIdsResolved,
     arms: [...arms],
     trials,
+    memoryEnabled: false,
     comparison,
     byArm,
     matrix,
@@ -194,7 +207,7 @@ async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, w
 
   if (workspace?.workspacePath) {
     try {
-      profiles = resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
+      profiles = resolveVerificationProfiles(target.targetId || target.kind);
       const client = resolveArmModelClient({ mode, modelClient, scriptedProvider, task, config, arm });
       execution = arm === "single-shot"
         ? await runSingleShot({ task, workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, policy, profiles, modelClient: client, budgets })
@@ -211,7 +224,7 @@ async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, w
       hiddenAcceptance = unavailableAcceptance(error?.code || "ACCEPTANCE_LAUNCH_FAILED");
     }
     try {
-      profiles = profiles || resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
+      profiles = profiles || resolveVerificationProfiles(target.targetId || target.kind);
       publicRegression = await runPublicRegression({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profiles });
     } catch (error) {
       publicRegression = { ...unavailableRegression(error?.code || "REGRESSION_LAUNCH_FAILED"), message: String(error?.message || error) };
@@ -222,8 +235,10 @@ async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, w
     try { workspaceManager.cleanupWorkspace(runId); } catch (error) { executionError = executionError || safeError(error, secrets); }
   }
 
+  const internalVerified = execution.status === "finished";
   const verified = publicRegression.passed === true;
   const accepted = hiddenAcceptance.passed === true;
+  const passed = verified && accepted;
   return redact({
     id: task.id,
     taskId: task.id,
@@ -233,10 +248,15 @@ async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, w
     category: task.category,
     arm,
     mode,
-    status: execution.status === "finished" && verified && accepted ? "verified" : execution.status === "finished" ? "evaluated" : "failed",
+    status: passed ? "verified" : internalVerified ? "evaluated" : "failed",
+    internalStatus: execution.status,
+    internalVerified,
+    receiptValid: false,
     verified,
     accepted,
-    passed: verified && accepted,
+    publicPassed: verified,
+    hiddenPassed: accepted,
+    passed,
     startedAt,
     finishedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAtMs,
@@ -244,10 +264,11 @@ async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, w
     usage: execution.usage || emptyUsage(),
     repairRounds: execution.repairRounds || 0,
     scopeViolations: execution.scopeViolations || 0,
+    errorCode: execution.errorCode || executionError?.code || null,
     hiddenAcceptance,
     publicRegression,
     ...(keepWorkspaces && workspace?.workspacePath ? { workspacePath: workspace.workspacePath } : {}),
-    error: executionError,
+    error: executionError || (execution.error ? { code: execution.errorCode || null, message: execution.error } : null),
   }, secrets);
 }
 
@@ -257,6 +278,7 @@ async function runSingleShot({ task, workspaceRoot, baseCommit, policy, profiles
   const budget = createRunBudget({ ...budgets, maxTurns: 1, maxExploreTurns: 0, maxRepairRounds: 0 });
   const usage = emptyUsage();
   let scopeViolations = 0;
+  let budgetError = null;
   budget.recordTurn("coding");
   const turnStartedAt = Date.now();
   const turn = await modelClient.completeTurn({
@@ -274,6 +296,9 @@ async function runSingleShot({ task, workspaceRoot, baseCommit, policy, profiles
   const calls = Array.isArray(assistant.tool_calls) ? assistant.tool_calls : [];
   if (calls.length) {
     for (const call of calls) {
+      const check = checkToolBudget(budget, usage, budgets);
+      if (!check.ok) { budgetError = check; break; }
+      budget.recordToolCall();
       usage.toolCalls += 1;
       const name = String(call?.function?.name || "");
       const args = parseArguments(call?.function?.arguments);
@@ -288,6 +313,9 @@ async function runSingleShot({ task, workspaceRoot, baseCommit, policy, profiles
   } else {
     const payload = parseEditPayload(assistant.content);
     for (const item of payload) {
+      const check = checkToolBudget(budget, usage, budgets);
+      if (!check.ok) { budgetError = check; break; }
+      budget.recordToolCall();
       usage.toolCalls += 1;
       const result = item.type === "create_file"
         ? runtime.executeToolCall("create_file", item.args)
@@ -295,7 +323,7 @@ async function runSingleShot({ task, workspaceRoot, baseCommit, policy, profiles
       if (result?.errorCode === "SCOPE_DENIED") scopeViolations += 1;
     }
   }
-  return { status: calls.length || parseEditPayload(assistant.content).length ? "finished" : "incomplete", usage, scopeViolations, repairRounds: 0 };
+  return { status: budgetError ? "failed" : calls.length || parseEditPayload(assistant.content).length ? "finished" : "incomplete", errorCode: budgetError?.code, error: budgetError?.reason, usage, scopeViolations, repairRounds: 0 };
 }
 
 async function runSearchEdit({ task, workspaceRoot, baseCommit, policy, profiles, modelClient, budgets }) {
@@ -312,6 +340,7 @@ async function runSearchEdit({ task, workspaceRoot, baseCommit, policy, profiles
   }];
   let scopeViolations = 0;
   let finished = false;
+  let budgetError = null;
 
   while (budget.check("coding").ok) {
     budget.recordTurn("coding");
@@ -334,6 +363,8 @@ async function runSearchEdit({ task, workspaceRoot, baseCommit, policy, profiles
 
     let stopAfterTurn = false;
     for (const call of calls) {
+      const check = checkToolBudget(budget, usage, budgets);
+      if (!check.ok) { budgetError = check; stopAfterTurn = true; break; }
       const name = String(call?.function?.name || "");
       const args = parseArguments(call?.function?.arguments);
       budget.recordToolCall();
@@ -354,7 +385,7 @@ async function runSearchEdit({ task, workspaceRoot, baseCommit, policy, profiles
     }
     if (stopAfterTurn) break;
   }
-  return { status: finished ? "finished" : "incomplete", usage, scopeViolations, repairRounds: 0 };
+  return { status: budgetError ? "failed" : finished ? "finished" : "incomplete", errorCode: budgetError?.code, error: budgetError?.reason, usage, scopeViolations, repairRounds: 0 };
 }
 
 function buildSingleShotContext({ task, workspaceRoot, policy }) {
@@ -427,19 +458,85 @@ function resolveArmModelClient({ mode, modelClient, scriptedProvider, task, conf
     throw new TypeError(`Scripted provider for ${arm}/${task.id} must be a provider or turn array`);
   }
   if (modelClient) return modelClient;
-  if (arm === "full-repair" && task.id === "T01") {
-    return createModelClient({ config, provider: createScriptedProvider(defaultT01Turns(), { model: "scripted-mock" }) });
-  }
+  if (task.id === "T01") return createModelClient({ config, provider: createScriptedProvider(defaultArmT01Turns(arm), { model: "scripted-mock" }) });
   return createModelClient({ config, provider: createScriptedProvider([], { model: "scripted-mock" }) });
+}
+
+function validateScriptedProviders({ arms, tasks, trials, scriptedProvidersByArmAndTask, modelClient }) {
+  if (modelClient) return;
+  for (const arm of arms) for (const task of tasks) for (let trialIndex = 0; trialIndex < trials; trialIndex += 1) {
+    const provider = resolveArmScriptedProvider({ scriptedProvidersByArmAndTask, arm, taskId: task.id, trialIndex, trials });
+    if (provider === undefined && task.id === "T01" && !hasArmProviderEntry(scriptedProvidersByArmAndTask, arm, task.id)) continue;
+    if (isValidScriptedProvider(provider)) continue;
+    const error = new TypeError(`Missing valid scripted provider for ${arm}/${task.id}/trial-${trialIndex + 1}`);
+    error.code = "INCOMPLETE_SCRIPTED_PROVIDERS";
+    throw error;
+  }
+}
+
+function hasArmProviderEntry(source = {}, arm, taskId) {
+  return source?.[arm]?.[taskId] !== undefined || source?.[`${arm}:${taskId}`] !== undefined || source?.[`${arm}.${taskId}`] !== undefined;
+}
+
+function isValidScriptedProvider(provider) {
+  return (typeof provider?.completeTurn === "function") || (Array.isArray(provider) && provider.length > 0);
+}
+
+function defaultArmT01Turns(arm) {
+  if (arm === "full-repair") return defaultT01Turns();
+  const serviceOld = "if (filters.q) issues = issues.filter((issue) => issue.title.includes(String(filters.q)));";
+  const serviceNew = "if (filters.q) {\n      const query = String(filters.q).toLocaleLowerCase('en');\n      issues = issues.filter((issue) => issue.title.toLocaleLowerCase('en').includes(query));\n    }";
+  const testOld = "test('title search uses exact-case substring matching', () => {\n  const service = makeService();\n  assert.equal(service.listIssues({ q: 'dashboard' }).length, 1);\n  assert.equal(service.listIssues({ q: 'Dashboard' }).length, 0);\n});";
+  const testNew = "test('title search uses case-insensitive substring matching', () => {\n  const service = makeService();\n  assert.equal(service.listIssues({ q: 'dashboard' }).length, 1);\n  assert.equal(service.listIssues({ q: 'DASHBOARD' }).length, 1);\n  assert.equal(service.listIssues({ q: 'DaShBoArD' }).length, 1);\n  assert.equal(service.listIssues({ q: 'not-a-real-title-fragment' }).length, 0);\n});";
+  if (arm === "single-shot") return [ (request) => {
+    const content = String(request.messages.at(-1)?.content || "");
+    const hashes = [...content.matchAll(/"relativePath":"([^"]+)","contentHash":"([a-f0-9]{64})"/g)];
+    const byPath = Object.fromEntries(hashes.map((match) => [match[1], match[2]]));
+    return { finishReason: "tool_calls", assistantMessage: { role: "assistant", tool_calls: [
+      { id: "default-service", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ relativePath: "src/services/issueService.js", expectedHash: byPath["src/services/issueService.js"], edits: [{ target: serviceOld, replacement: serviceNew }] }) } },
+      { id: "default-test", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ relativePath: "tests/services/issueService.test.js", expectedHash: byPath["tests/services/issueService.test.js"], edits: [{ target: testOld, replacement: testNew }] }) } },
+    ] } };
+  } ];
+  return [
+    toolTurn("read_file", { relativePath: "src/services/issueService.js" }, "default-read-service"),
+    (request) => toolTurn("edit_file", { relativePath: "src/services/issueService.js", expectedHash: toolResult(request, "default-read-service").contentHash, edits: [{ target: serviceOld, replacement: serviceNew }] }, "default-edit-service"),
+    toolTurn("read_file", { relativePath: "tests/services/issueService.test.js" }, "default-read-test"),
+    (request) => toolTurn("edit_file", { relativePath: "tests/services/issueService.test.js", expectedHash: toolResult(request, "default-read-test").contentHash, edits: [{ target: testOld, replacement: testNew }] }, "default-edit-test"),
+    toolTurn("finish", {}, "default-finish"),
+  ];
+}
+
+function toolTurn(name, args, id) {
+  return { finishReason: "tool_calls", assistantMessage: { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }] } };
+}
+
+function toolResult(request, id) {
+  const message = [...request.messages].reverse().find((entry) => entry.role === "tool" && entry.tool_call_id === id);
+  if (!message) throw new Error(`Missing tool result: ${id}`);
+  return JSON.parse(message.content);
+}
+
+function checkToolBudget(budget, usage, budgets = {}) {
+  const maxToolCalls = Number(budgets.maxToolCalls ?? DEFAULT_ABLATION_BUDGETS.maxToolCalls);
+  const maxDurationMs = Number(budgets.maxDurationMs ?? DEFAULT_ABLATION_BUDGETS.maxDurationMs);
+  if (usage.toolCalls >= maxToolCalls) return { ok: false, code: "BUDGET_EXHAUSTED", reason: `Tool call budget exceeded (${maxToolCalls})` };
+  const elapsedMs = budget.snapshot().elapsedMs;
+  if (elapsedMs >= maxDurationMs) return { ok: false, code: "BUDGET_EXHAUSTED", reason: `Run duration exceeded ${maxDurationMs} ms` };
+  return { ok: true };
 }
 
 function resolveArmScriptedProvider({ scriptedProvidersByArmAndTask, arm, taskId, trialIndex, trials }) {
   const source = scriptedProvidersByArmAndTask || {};
   let value = source?.[arm]?.[taskId] ?? source?.[`${arm}:${taskId}`] ?? source?.[`${arm}.${taskId}`];
-  if (value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.trials)) value = value.trials;
+  const explicitTrials = Boolean(value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.trials));
+  if (explicitTrials) {
+    if (value.trials.length !== trials) return undefined;
+    return value.trials[trialIndex];
+  }
   if (Array.isArray(value) && value.length === trials && value.every((item) => Array.isArray(item) || typeof item?.completeTurn === "function")) {
     return value[trialIndex];
   }
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => Array.isArray(item) || typeof item?.completeTurn === "function")) return undefined;
   return value;
 }
 

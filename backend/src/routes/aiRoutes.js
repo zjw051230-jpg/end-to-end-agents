@@ -479,13 +479,12 @@ function readEvalReports(projectRoot, configuredSecrets = []) {
   }
   entries.sort((left, right) => right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name, "en"));
 
-  const secrets = configuredSecrets.filter((secret) => typeof secret === "string" && secret.length > 0);
   const reports = [];
   for (const entry of entries) {
     try {
       const report = JSON.parse(fs.readFileSync(entry.filePath, "utf8"));
-      if (!report || typeof report !== "object" || Array.isArray(report)) continue;
-      reports.push(sanitizeEvalReport(report, secrets));
+      if (!isEvalReportShape(report)) continue;
+      reports.push(projectEvalReport(report, entry.name));
       if (reports.length >= 20) break;
     } catch {
       // Corrupt reports are omitted so one bad file cannot break the read-only endpoint.
@@ -494,17 +493,66 @@ function readEvalReports(projectRoot, configuredSecrets = []) {
   return reports;
 }
 
-function sanitizeEvalReport(value, secrets, keyName = "") {
-  if (/(?:api[_-]?key|authorization|secret)/i.test(keyName)) return undefined;
-  if (typeof value === "string") {
-    return secrets.reduce((text, secret) => text.split(secret).join("[REDACTED]"), value);
+function isEvalReportShape(report) {
+  return Boolean(report && typeof report === "object" && !Array.isArray(report)
+    && ["codingEvalRunner", "ablationRunner"].includes(report.runner)
+    && ["live", "scripted"].includes(report.mode)
+    && report.metrics && typeof report.metrics === "object" && !Array.isArray(report.metrics)
+    && Object.keys(report.metrics).some((key) => METRIC_FIELDS.includes(key))
+    && (Array.isArray(report.results) || (report.byArm && typeof report.byArm === "object" && !Array.isArray(report.byArm))));
+}
+
+const EVAL_RESULT_FIELDS = ["taskId", "title", "category", "arm", "trial", "passed", "status", "internalStatus", "verified", "internalVerified", "receiptValid", "publicPassed", "hiddenPassed", "turns", "toolCalls", "tokens", "cacheHitPct", "latencyMs", "repairCycles", "scopeViolations", "errorCode"];
+const METRIC_FIELDS = ["mode", "model", "arm", "trials", "taskCount", "verifiedCount", "acceptedCount", "passedCount", "passAt1", "passPowK", "firstPatchPassCount", "firstPatchPassRate", "repairTriggeredCount", "repairSuccessCount", "repairSuccessRate", "regressionFailureCount", "regressionRate", "medianLatencyMs", "p95LatencyMs", "totalLatencyMs", "totalTokens", "cachedTokens", "tokensPerSuccess", "avgTurns", "avgToolCalls", "scopeViolations"];
+
+function projectFields(source, fields) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+  return Object.fromEntries(fields.filter((field) => Object.hasOwn(source, field)).map((field) => [field, source[field]]));
+}
+
+function projectMetrics(metrics) {
+  const projected = {};
+  for (const key of METRIC_FIELDS) {
+    if (!Object.hasOwn(metrics || {}, key)) continue;
+    const value = metrics[key];
+    if (["mode", "model", "arm"].includes(key)) {
+      if (typeof value === "string") projected[key] = value;
+    } else if (["passAt1", "passPowK"].includes(key)) {
+      const summary = projectFields(value, ["k", "ratio", "numerator", "denominator"]);
+      projected[key] = Object.fromEntries(Object.entries(summary).filter(([, item]) => typeof item === "number" && Number.isFinite(item)));
+    } else if (typeof value === "number" && Number.isFinite(value)) projected[key] = value;
   }
-  if (Array.isArray(value)) return value.map((item) => sanitizeEvalReport(item, secrets)).filter((item) => item !== undefined);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => !/(?:api[_-]?key|authorization|secret)/i.test(key))
-    .map(([key, item]) => [key, sanitizeEvalReport(item, secrets, key)])
-    .filter(([, item]) => item !== undefined));
+  return projected;
+}
+
+function projectResults(results = []) {
+  return results.filter((result) => result && typeof result === "object" && !Array.isArray(result)).map((result) => {
+    const output = {};
+    for (const field of EVAL_RESULT_FIELDS) {
+      const value = result[field];
+      if (value === undefined) continue;
+      if (["passed", "verified", "internalVerified", "receiptValid", "publicPassed", "hiddenPassed"].includes(field)) {
+        if (typeof value === "boolean") output[field] = value;
+      } else if (["trial", "turns", "toolCalls", "tokens", "cacheHitPct", "latencyMs", "repairCycles", "scopeViolations"].includes(field)) {
+        if (typeof value === "number" && Number.isFinite(value)) output[field] = value;
+      } else if (typeof value === "string") output[field] = value;
+    }
+    return output;
+  });
+}
+
+function projectEvalReport(report, fileName) {
+  const fields = ["runner", "mode", "arm", "arms", "model", "trials", "memoryEnabled", "startedAt", "finishedAt", "createdAt", "taskIds"];
+  const projected = { fileName, ...projectFields(report, fields), metrics: projectMetrics(report.metrics) };
+  for (const key of ["runner", "mode", "arm", "model", "startedAt", "finishedAt", "createdAt"]) if (projected[key] !== undefined && typeof projected[key] !== "string") delete projected[key];
+  for (const key of ["trials"]) if (projected[key] !== undefined && (!Number.isFinite(projected[key]) || projected[key] < 0)) delete projected[key];
+  if (projected.memoryEnabled !== undefined && typeof projected.memoryEnabled !== "boolean") delete projected.memoryEnabled;
+  for (const key of ["arms", "taskIds"]) if (projected[key] !== undefined && (!Array.isArray(projected[key]) || !projected[key].every((item) => typeof item === "string"))) delete projected[key];
+  if (Array.isArray(report.comparison)) projected.comparison = report.comparison.filter((row) => row && typeof row === "object").map((row) => ({ arm: row.arm, metrics: projectMetrics(row.metrics) }));
+  if (Array.isArray(report.matrix)) projected.matrix = report.matrix.filter((row) => row && typeof row === "object").map((row) => ({ taskId: row.taskId, title: row.title, status: row.status, arms: row.arms && typeof row.arms === "object" ? Object.fromEntries(Object.entries(row.arms).map(([arm, cell]) => [arm, projectFields(cell, ["passed", "verified", "accepted", "repairRounds", "turns", "totalTokens", "durationMs", "status"]) ])) : {} }));
+  if (report.byArm && typeof report.byArm === "object") projected.byArm = Object.fromEntries(Object.entries(report.byArm).filter(([, suite]) => suite && typeof suite === "object").map(([arm, suite]) => [arm, { metrics: projectMetrics(suite.metrics), results: projectResults(suite.results) }]));
+  if (Array.isArray(report.results)) projected.results = projectResults(report.results);
+  return projected;
 }
 
 function isAlgorithmTask(task) {

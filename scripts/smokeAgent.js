@@ -31,6 +31,8 @@ async function main(argv = process.argv.slice(2)) {
       projectRoot: PROJECT_ROOT,
       config,
       taskIds: options.tasks,
+      arm: options.arm,
+      trials: options.trials,
       mode: options.mode,
       memoryEnabled: options.memoryEnabled,
       outFile,
@@ -63,7 +65,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 function parseArguments(argv) {
-  const options = { mode: "scripted", tasks: ["T01"], out: null, ablation: false, arms: [...ABLATION_ARMS], trials: 1, memoryEnabled: false };
+  const options = { mode: "scripted", tasks: ["T01"], out: null, ablation: false, arms: [...ABLATION_ARMS], arm: "full-repair", trials: 1, memoryEnabled: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--mode") {
@@ -82,6 +84,9 @@ function parseArguments(argv) {
       options.memoryEnabled = value === "on";
     } else if (argument === "--arms") {
       options.arms = parseArmList(requiredValue(argv, ++index, argument));
+    } else if (argument === "--arm") {
+      options.arm = requiredValue(argv, ++index, argument);
+      if (options.arm !== "full-repair") throw new Error('--arm must be "full-repair" for standalone evaluation');
     } else if (argument === "--trials") {
       const value = Number(requiredValue(argv, ++index, argument));
       if (!Number.isInteger(value) || value < 1) throw new Error("--trials must be a positive integer");
@@ -94,6 +99,8 @@ function parseArguments(argv) {
   }
   const unknown = options.tasks.filter((id) => !ALL_TASKS.includes(id));
   if (unknown.length) throw new Error(`Unknown task id: ${unknown.join(", ")}`);
+  if (options.ablation && options.memoryEnabled) throw new Error("--memory on is unavailable with --ablation; cross-task memory stays disabled by default for benchmark cleanliness");
+  if (!options.ablation && options.arm !== "full-repair") throw new Error('--arm must be "full-repair" for standalone evaluation');
   return options;
 }
 

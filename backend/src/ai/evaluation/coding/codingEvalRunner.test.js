@@ -8,6 +8,7 @@ const { runCodingEvalSuite } = require("./codingEvalRunner");
 const { runAblationSuite, ABLATION_ARMS } = require("./ablationRunner");
 const { createAiRouter } = require("../../../routes/aiRoutes");
 const { TaskStore } = require("../../../runtime/taskStore");
+const { spawnSync } = require("node:child_process");
 
 const projectRoot = path.resolve(__dirname, "../../../../..");
 const baselineWorkspace = path.join(projectRoot, "fixtures/patchboard");
@@ -49,6 +50,14 @@ describe("coding agent evaluation harness", () => {
     expect(result.metrics.passedCount).toBe(1);
   }, 120000);
 
+  it("runs two standalone trials and rejects unsupported suite options", async () => {
+    const result = await runCodingEvalSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], trials: 2, mode: "scripted" });
+    expect(result.results.map((item) => item.trial)).toEqual([1, 2]);
+    expect(result.metrics.passPowK).toMatchObject({ k: 2, numerator: 1, denominator: 1, ratio: 1 });
+    await expect(runCodingEvalSuite({ projectRoot, taskIds: ["T01"], arm: "search-edit" })).rejects.toThrow(/arm must be "full-repair"/);
+    await expect(runCodingEvalSuite({ projectRoot, taskIds: ["T01"], trials: 0 })).rejects.toThrow(/trials must be a positive integer/);
+  }, 180000);
+
   it("runs the isolated three-arm ablation across two T01 trials", async () => {
     const singleShotProviders = [createSingleShotProvider(), createSingleShotProvider()];
     const searchEditProviders = [
@@ -75,12 +84,19 @@ describe("coding agent evaluation harness", () => {
 
     expect(report.runner).toBe("ablationRunner");
     expect(report.arms).toEqual(["single-shot", "search-edit", "full-repair"]);
+    expect(report.memoryEnabled).toBe(false);
     expect(report.matrix).toHaveLength(1);
     expect(report.matrix[0].arms).toMatchObject({
       "single-shot": { passed: true, verified: true, accepted: true },
       "search-edit": { passed: true, verified: true, accepted: true },
       "full-repair": { passed: true, verified: true, accepted: true, repairRounds: 2 },
     });
+    for (const arm of ABLATION_ARMS) for (const result of report.byArm[arm].results) {
+      expect(result).toHaveProperty("internalStatus");
+      expect(result).toHaveProperty("internalVerified");
+      expect(result).toHaveProperty("receiptValid");
+      expect(result.passed).toBe(result.publicPassed && result.hiddenPassed);
+    }
     for (const arm of ABLATION_ARMS) {
       const metric = report.comparison.find((entry) => entry.arm === arm).metrics;
       expect(metric).toMatchObject({
@@ -100,6 +116,61 @@ describe("coding agent evaluation harness", () => {
     expect(fullRepairProviders.every((provider) => provider.requests.some((request) => request.tools.some((tool) => tool.function.name === "run_verification")))).toBe(true);
   }, 240000);
 
+  it("supplies complete built-in T01 scripted inputs and rejects incomplete comparisons before grading", async () => {
+    const report = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], mode: "scripted" });
+    expect(Object.keys(report.byArm)).toEqual(ABLATION_ARMS);
+    expect(report.memoryEnabled).toBe(false);
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: [] } } }))
+      .rejects.toMatchObject({ code: "INCOMPLETE_SCRIPTED_PROVIDERS" });
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], trials: 2, mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: { trials: [createSingleShotProvider()] } } } }))
+      .rejects.toMatchObject({ code: "INCOMPLETE_SCRIPTED_PROVIDERS" });
+  }, 120000);
+
+  it("rejects cross-task memory for ablation runs and CLI invocation", async () => {
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], memoryEnabled: true }))
+      .rejects.toThrow(/cross-task memory is disabled by default for benchmark cleanliness/);
+    const cli = spawnSync(process.execPath, [path.join(projectRoot, "scripts/smokeAgent.js"), "--mode", "scripted", "--ablation", "--memory", "on", "--tasks", "T01"], { encoding: "utf8" });
+    expect(cli.status).toBe(1);
+    expect(cli.stderr).toMatch(/cross-task memory stays disabled by default for benchmark cleanliness/);
+    const unsupportedArm = spawnSync(process.execPath, [path.join(projectRoot, "scripts/smokeAgent.js"), "--mode", "scripted", "--arm", "search-edit"], { encoding: "utf8" });
+    expect(unsupportedArm.status).toBe(1);
+    expect(unsupportedArm.stderr).toMatch(/--arm must be "full-repair"/);
+  });
+
+  it("enforces explicit tool and wall clock budgets before each call in simple arms", async () => {
+    const batchProvider = {
+      model: "budget-test",
+      async completeTurn() { return { finishReason: "tool_calls", assistantMessage: { tool_calls: [0, 1, 2].map((n) => rawToolCall("edit_file", { relativePath: "src/services/issueService.js", expectedHash: "x", edits: [] }, `budget-${n}`)) } }; },
+    };
+    const search = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], mode: "scripted", scriptedProvidersByArmAndTask: { "search-edit": { T01: batchProvider } }, budgets: { maxToolCalls: 1 } });
+    expect(search.byArm["search-edit"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED", usage: { toolCalls: 1 } });
+
+    const jsonFallbackProvider = {
+      model: "budget-test",
+      async completeTurn() {
+        return {
+          finishReason: "stop",
+          assistantMessage: { content: JSON.stringify({ edits: [0, 1].map((n) => ({ relativePath: "src/services/issueService.js", content: `replacement-${n}` })) }) },
+        };
+      },
+    };
+    const single = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: jsonFallbackProvider } }, budgets: { maxToolCalls: 1 } });
+    expect(single.byArm["single-shot"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED", usage: { toolCalls: 1 } });
+
+    const timed = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: jsonFallbackProvider } }, budgets: { maxDurationMs: 0 } });
+    expect(timed.byArm["single-shot"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED", usage: { toolCalls: 0 } });
+  }, 180000);
+
+  it("counts durable SCOPE_DENIED tool completion payloads", () => {
+    const { readScopeViolations } = require("./codingEvalRunner");
+    const controller = { eventStore: { readEvents: () => [
+      { type: "tool.completed", payload: { errorCode: "SCOPE_DENIED" } },
+      { type: "tool.completed", payload: { summary: "SCOPE_DENIED path is outside workspace" } },
+      { type: "tool.completed", summary: "SCOPE_DENIED legacy summary" },
+    ] } };
+    expect(readScopeViolations(controller, "run-1")).toBe(2);
+  });
+
   it("serves all coding tasks and arms plus safe, sorted report files", async () => {
     const harness = await createAiApiHarness();
     try {
@@ -113,8 +184,14 @@ describe("coding agent evaluation harness", () => {
       fs.mkdirSync(reportsDirectory, { recursive: true });
       const newestPath = path.join(reportsDirectory, "eval-newest.json");
       const olderPath = path.join(reportsDirectory, "eval-older.json");
-      fs.writeFileSync(newestPath, JSON.stringify({ runner: "ablationRunner", createdAt: "new", nested: { apiKey: "route-test-key" }, note: "route-test-key" }));
-      fs.writeFileSync(olderPath, JSON.stringify({ runner: "codingEvalRunner", createdAt: "old" }));
+      const validReport = {
+        runner: "codingEvalRunner", mode: "scripted", arm: "full-repair", model: "safe-model", trials: 1,
+        createdAt: "new", metrics: { taskCount: 1, passedCount: 1 },
+        results: [{ taskId: "T01", passed: true, turns: 2, stdout: "synthetic-hidden-credential", stderr: "synthetic-hidden-credential", verificationReceipt: { stdout: "synthetic-hidden-credential" }, hiddenAcceptance: { message: "synthetic-hidden-credential" }, patch: "private patch" }],
+      };
+      fs.writeFileSync(newestPath, JSON.stringify(validReport));
+      fs.writeFileSync(olderPath, JSON.stringify({ runner: "ablationRunner", mode: "live", createdAt: "old", arms: ["single-shot"], metrics: { taskCount: 1 }, byArm: { "single-shot": { metrics: { taskCount: 1 }, results: [] } } }));
+      fs.writeFileSync(path.join(reportsDirectory, "eval-malformed.json"), JSON.stringify({ runner: "codingEvalRunner", mode: "unknown", metrics: {}, results: [] }));
       fs.writeFileSync(path.join(reportsDirectory, "eval-corrupt.json"), "{");
       fs.writeFileSync(path.join(harness.projectRoot, "eval-outside.json"), JSON.stringify({ runner: "outside" }));
       fs.symlinkSync(path.join(harness.projectRoot, "eval-outside.json"), path.join(reportsDirectory, "eval-traversal.json"));
@@ -124,8 +201,13 @@ describe("coding agent evaluation harness", () => {
       const reports = await harness.request("/api/ai/eval/reports");
       expect(reports.status).toBe(200);
       expect(reports.body.reports.map((report) => report.createdAt)).toEqual(["new", "old"]);
+      expect(reports.body.reports[0]).toMatchObject({ fileName: "eval-newest.json", runner: "codingEvalRunner", mode: "scripted", metrics: { taskCount: 1 } });
+      expect(reports.body.reports[0].results[0]).toEqual({ taskId: "T01", passed: true, turns: 2 });
       expect(reports.body.latest).toEqual(reports.body.reports[0]);
       expect(JSON.stringify(reports.body)).not.toContain("route-test-key");
+      expect(JSON.stringify(reports.body)).not.toContain("synthetic-hidden-credential");
+      expect(JSON.stringify(reports.body)).not.toContain("verificationReceipt");
+      expect(JSON.stringify(reports.body)).not.toContain("hiddenAcceptance");
       expect(JSON.stringify(reports.body)).not.toContain("outside");
     } finally {
       await harness.close();

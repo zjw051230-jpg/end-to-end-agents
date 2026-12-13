@@ -67,8 +67,11 @@ test("illegal transitions return validation errors without changing stored statu
 test("the issue form renders the workflow status choices", () => {
   const issueForm = require(path.join(workspaceRoot, "public/components/issueForm.js"));
   const html = issueForm.renderIssueForm([], { status: "todo" });
-  for (const status of ["todo", "in_progress", "review", "done"]) {
-    assert.match(html, new RegExp(`<option value=[\"']${status}[\"']`));
-  }
   assert.match(html, /<form[\s\S]*<\/form>/i);
+  const options = [...html.matchAll(/<option\b[^>]*value=[\"']([^\"']+)[\"'][^>]*>/gi)].map((match) => match[1]);
+  const filteredTransitions = options.includes("todo") && options.includes("in_progress") && options.includes("archived") && !options.includes("done");
+  const visibleText = html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").toLocaleLowerCase("en");
+  const guidance = /todo/.test(visibleText) && /in_progress|in progress/.test(visibleText) && /archived/.test(visibleText)
+    && /allowed|next|transition|workflow/.test(visibleText);
+  assert.ok(filteredTransitions || guidance, "todo form must filter its allowed next statuses or explain the allowed workflow transitions");
 });

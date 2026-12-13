@@ -37,6 +37,7 @@ async function runCodingEvalSuite({
 } = {}) {
   if (mode !== "scripted" && mode !== "live") throw new TypeError('mode must be "scripted" or "live"');
   if (!Number.isInteger(trials) || trials < 1) throw new TypeError("trials must be a positive integer");
+  if (arm !== "full-repair") throw new TypeError('arm must be "full-repair" for runCodingEvalSuite');
   const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
   const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
   const tasks = getCodingEvalTasks(taskIds);
@@ -48,7 +49,8 @@ async function runCodingEvalSuite({
 
   try {
     for (const task of tasks) {
-      results.push(await runOneTask({
+      for (let trial = 1; trial <= trials; trial += 1) results.push({
+        ...await runOneTask({
         task,
         projectRoot: resolvedProjectRoot,
         config: runtimeConfig,
@@ -61,9 +63,10 @@ async function runCodingEvalSuite({
         secrets,
         workspaceManager: undefined,
         runTag: "",
+        trial,
         memoryEnabled: memoryEnabled === true,
         lessonMemoryStore,
-      }));
+      }), trial });
     }
   } finally {
     if (!keepWorkspaces) fs.rmSync(evaluationRoot, { recursive: true, force: true });
@@ -92,7 +95,7 @@ async function runCodingEvalSuite({
   return report;
 }
 
-async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets, workspaceManager: sharedWorkspaceManager, runTag = "", memoryEnabled = false, lessonMemoryStore }) {
+async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets, workspaceManager: sharedWorkspaceManager, runTag = "", memoryEnabled = false, lessonMemoryStore, trial = 1 }) {
   const startedAtMs = Date.now();
   const taskRuntimeRoot = path.join(evaluationRoot, runTag || task.id);
   const workspaceManager = sharedWorkspaceManager || createWorkspaceManager({
@@ -175,6 +178,8 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
   const publicPassed = publicRegression.passed === true;
   return redact({
     id: task.id,
+    taskId: task.id,
+    trial,
     title: task.title,
     difficulty: task.difficulty,
     category: task.category,
@@ -287,7 +292,10 @@ function defaultT01Turns() {
 function readScopeViolations(controller, runId) {
   try {
     const events = controller?.eventStore?.readEvents(runId) || [];
-    return events.filter((event) => event?.type === "tool.completed" && /^SCOPE_DENIED\b/.test(String(event.summary || ""))).length;
+    return events.filter((event) => event?.type === "tool.completed" && (
+      event?.payload?.errorCode === "SCOPE_DENIED"
+      || /^SCOPE_DENIED\b/.test(String(event?.payload?.summary || ""))
+    )).length;
   } catch {
     return 0;
   }
@@ -342,4 +350,4 @@ function redact(value, secrets) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secrets)]));
 }
 
-module.exports = { runCodingEvalSuite, runOneTask, defaultT01Turns, resolveTaskModelClient, modelName };
+module.exports = { runCodingEvalSuite, runOneTask, defaultT01Turns, resolveTaskModelClient, modelName, readScopeViolations };
