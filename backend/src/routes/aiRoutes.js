@@ -19,6 +19,8 @@ const {
   createRemotePreview,
   createRemotePr,
 } = require("../ai/delivery/prDeliveryAgent");
+const { previewRunDelivery, commitRunDelivery, previewRunRemoteDelivery, rejectSandboxRemotePr } = require("../ai/delivery/runDeliveryGate");
+const { createWorkspacePolicy } = require("../ai/workspace/workspacePolicy");
 const { chatCompletion } = require("../ai/model/openaiCompatibleClient");
 const { createRunController } = require("../runtime/runController");
 const { TERMINAL_STATUSES } = require("../runtime/runReducer");
@@ -321,6 +323,11 @@ function createAiRouter({ config, taskStore, runController } = {}) {
 
   router.get("/tasks/:taskId/delivery/preview", (req, res, next) => {
     try {
+      const run = durableRuns.getRun(req.params.taskId);
+      if (run) {
+        const policy = createWorkspacePolicy({ workspaceRoot: run.workspace?.workspacePath || "." });
+        return res.json({ delivery: previewRunDelivery({ run, policy }) });
+      }
       const task = taskStore.get(req.params.taskId);
       if (!task) return res.status(404).json({ error: "task not found" });
 
@@ -333,6 +340,12 @@ function createAiRouter({ config, taskStore, runController } = {}) {
 
   router.post("/tasks/:taskId/delivery/commit", (req, res, next) => {
     try {
+      const run = durableRuns.getRun(req.params.taskId);
+      if (run) {
+        const policy = createWorkspacePolicy({ workspaceRoot: run.workspace?.workspacePath || "." });
+        const result = commitRunDelivery({ run, runController: durableRuns, policy });
+        return res.status(201).json(result);
+      }
       const task = taskStore.get(req.params.taskId);
       if (!task) return res.status(404).json({ error: "task not found" });
 
@@ -347,6 +360,8 @@ function createAiRouter({ config, taskStore, runController } = {}) {
 
   router.get("/tasks/:taskId/delivery/remote-preview", (req, res, next) => {
     try {
+      const run = durableRuns.getRun(req.params.taskId);
+      if (run) return res.json({ delivery: previewRunRemoteDelivery({ run }) });
       const task = taskStore.get(req.params.taskId);
       if (!task) return res.status(404).json({ error: "task not found" });
 
@@ -359,6 +374,13 @@ function createAiRouter({ config, taskStore, runController } = {}) {
 
   router.post("/tasks/:taskId/delivery/pr", (req, res, next) => {
     try {
+      const run = durableRuns.getRun(req.params.taskId);
+      if (run) {
+        rejectSandboxRemotePr({ run });
+        previewRunRemoteDelivery({ run });
+        const delivery = createRemotePr({ repoRoot: run.workspace.workspacePath, task: run, approval: req.body || {} });
+        return res.status(202).json({ task: run, delivery });
+      }
       const task = taskStore.get(req.params.taskId);
       if (!task) return res.status(404).json({ error: "task not found" });
 

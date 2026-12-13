@@ -1,0 +1,91 @@
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const { previewRunDelivery, commitRunDelivery, previewRunRemoteDelivery, rejectSandboxRemotePr } = require("./runDeliveryGate");
+const { createWorkspacePolicy } = require("../workspace/workspacePolicy");
+
+function git(cwd, ...args) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+  if (result.status !== 0) throw new Error(result.stderr);
+  return result.stdout.trim();
+}
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-gate-"));
+  const source = path.join(root, "source");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(source); fs.mkdirSync(workspace);
+  for (const cwd of [source, workspace]) {
+    git(cwd, "init", "-q");
+    git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base");
+  }
+  fs.writeFileSync(path.join(source, "source.txt"), "untouched\n");
+  const baseCommit = git(workspace, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(workspace, "change.txt"), "change\n");
+  const run = {
+    id: "run-test", requirement: "Add a safe change", status: "verified",
+    workspace: { workspacePath: workspace, baseCommit, branch: "ai/run-test", targetKind: "builtin_fixture" },
+    baselineReceipt: { passed: true },
+    latestVerificationReceipt: { passed: true, testsExecuted: 1, testsPassed: 1, patchHash: null, baseCommit },
+    approvals: { delivery: { patchHash: null } },
+  };
+  const policy = createWorkspacePolicy({ workspaceRoot: workspace });
+  return { root, source, workspace, run, policy };
+}
+
+function clean(f) { fs.rmSync(f.root, { recursive: true, force: true }); }
+
+describe("isolated run delivery gate", () => {
+  let f;
+  afterEach(() => { if (f) clean(f); f = null; });
+
+  it("requires delivery approval before commit", () => {
+    f = fixture();
+    f.run.latestVerificationReceipt.patchHash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
+    f.run.approvals = {};
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "DELIVERY_APPROVAL_REQUIRED", statusCode: 409 }));
+  });
+
+  it("requires a successful verification receipt", () => {
+    f = fixture();
+    f.run.latestVerificationReceipt = null;
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "VERIFICATION_REQUIRED", statusCode: 409 }));
+    f.run.latestVerificationReceipt = { passed: false, testsExecuted: 1, testsPassed: 0, patchHash: "failed", baseCommit: f.run.workspace.baseCommit };
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "VERIFICATION_REQUIRED", statusCode: 409 }));
+  });
+
+  it("invalidates verification and approval when the workspace patch changes", () => {
+    f = fixture();
+    const hash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
+    f.run.latestVerificationReceipt.patchHash = hash;
+    f.run.approvals.delivery.patchHash = hash;
+    fs.appendFileSync(path.join(f.workspace, "change.txt"), "later\n");
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "STALE_VERIFICATION_RECEIPT", statusCode: 409 }));
+    f.run.latestVerificationReceipt.patchHash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "STALE_DELIVERY_APPROVAL", statusCode: 409 }));
+  });
+
+  it("commits verified approved files only in the isolated workspace", () => {
+    f = fixture();
+    const hash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
+    f.run.latestVerificationReceipt.patchHash = hash;
+    f.run.approvals.delivery.patchHash = hash;
+    const events = [];
+    const ctl = { eventStore: { append: (_id, type, payload) => events.push({ type, payload }) }, runStore: { replayFromEvents: () => ({ ...f.run, status: "committed" }) } };
+    const result = commitRunDelivery({ run: f.run, runController: ctl, policy: f.policy });
+    expect(result.task.status).toBe("committed");
+    expect(result.delivery.commitHash).toMatch(/^[a-f0-9]{40}$/);
+    expect(git(f.workspace, "status", "--porcelain")).toBe("");
+    expect(fs.readFileSync(path.join(f.source, "source.txt"), "utf8")).toBe("untouched\n");
+    expect(git(f.workspace, "log", "-1", "--format=%B")).not.toMatch(/Co-Authored-By:.*Claude/i);
+    expect(events[0].type).toBe("run.committed");
+  });
+
+  it("blocks sandbox remote PRs and previews", () => {
+    f = fixture();
+    expect(previewRunDelivery({ run: f.run, policy: f.policy }).remoteDisabled).toBe(true);
+    expect(() => rejectSandboxRemotePr({ run: f.run })).toThrow(expect.objectContaining({ code: "SANDBOX_REMOTE_DISABLED", statusCode: 403 }));
+    expect(previewRunRemoteDelivery({ run: f.run }).remoteDisabled).toBe(true);
+  });
+});
