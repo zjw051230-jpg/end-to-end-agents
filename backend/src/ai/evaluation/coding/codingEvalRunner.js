@@ -23,7 +23,9 @@ const LIVE_DEFAULT_BUDGETS = Object.freeze({
 async function runCodingEvalSuite({
   projectRoot,
   config = {},
-  taskIds = ["T01", "T03", "T04"],
+  taskIds = ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08"],
+  arm = "full-repair",
+  trials = 1,
   mode = "scripted",
   modelClient,
   scriptedProvidersByTask = {},
@@ -32,6 +34,7 @@ async function runCodingEvalSuite({
   outFile,
 } = {}) {
   if (mode !== "scripted" && mode !== "live") throw new TypeError('mode must be "scripted" or "live"');
+  if (!Number.isInteger(trials) || trials < 1) throw new TypeError("trials must be a positive integer");
   const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
   const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
   const tasks = getCodingEvalTasks(taskIds);
@@ -53,6 +56,8 @@ async function runCodingEvalSuite({
         keepWorkspaces: keepWorkspaces === true,
         evaluationRoot,
         secrets,
+        workspaceManager: undefined,
+        runTag: "",
       }));
     }
   } finally {
@@ -64,10 +69,12 @@ async function runCodingEvalSuite({
   const report = redact({
     runner: "codingEvalRunner",
     mode,
+    arm,
+    trials,
     model,
     startedAt,
     finishedAt,
-    metrics: aggregateEvalMetrics({ results, mode, model }),
+    metrics: aggregateEvalMetrics({ results, mode, model, arm, trials }),
     results,
   }, secrets);
   if (outFile) {
@@ -79,14 +86,15 @@ async function runCodingEvalSuite({
   return report;
 }
 
-async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets }) {
+async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets, workspaceManager: sharedWorkspaceManager, runTag = "" }) {
   const startedAtMs = Date.now();
-  const taskRuntimeRoot = path.join(evaluationRoot, task.id);
-  const workspaceManager = createWorkspaceManager({
+  const taskRuntimeRoot = path.join(evaluationRoot, runTag || task.id);
+  const workspaceManager = sharedWorkspaceManager || createWorkspaceManager({
     projectRoot,
     workspacesRoot: path.join(taskRuntimeRoot, "workspaces"),
   });
-  const runId = `eval-${task.id.toLowerCase()}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const tag = runTag ? `-${String(runTag).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 30)}` : "";
+  const runId = `eval-${task.id.toLowerCase()}${tag}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   let snapshot = null;
   let workspace = null;
   let hiddenAcceptance = unavailableAcceptance("WORKSPACE_UNAVAILABLE");
@@ -94,6 +102,7 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
   let executionError = null;
   let taskModelClient;
   let controller;
+  let scopeViolations = 0;
 
   try {
     taskModelClient = resolveTaskModelClient({ mode, modelClient, scriptedProvider, task, config });
@@ -127,6 +136,7 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
     await controller.waitForIdle(initial.id);
     snapshot = controller.getRun(initial.id);
     workspace = workspaceManager.getWorkspace(initial.id);
+    scopeViolations = readScopeViolations(controller, initial.id);
 
     if (workspace?.workspacePath && snapshot?.workspace?.baseCommit) {
       const acceptanceTestPath = path.resolve(projectRoot, task.acceptanceTestPath);
@@ -172,6 +182,7 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
     baseCommit: workspace?.baseCommit || snapshot?.workspace?.baseCommit || null,
     usage: snapshot?.usage || emptyUsage(),
     repairRounds: snapshot?.repairRounds || 0,
+    scopeViolations,
     patchSummary: snapshot?.patchSummary || null,
     latestVerificationReceipt: snapshot?.latestVerificationReceipt || snapshot?.verificationReceipt || null,
     hiddenAcceptance,
@@ -264,6 +275,15 @@ function defaultT01Turns() {
   ];
 }
 
+function readScopeViolations(controller, runId) {
+  try {
+    const events = controller?.eventStore?.readEvents(runId) || [];
+    return events.filter((event) => event?.type === "tool.completed" && /^SCOPE_DENIED\b/.test(String(event.summary || ""))).length;
+  } catch {
+    return 0;
+  }
+}
+
 function toolTurn(name, args, id) {
   return {
     finishReason: "tool_calls",
@@ -313,4 +333,4 @@ function redact(value, secrets) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secrets)]));
 }
 
-module.exports = { runCodingEvalSuite };
+module.exports = { runCodingEvalSuite, runOneTask, defaultT01Turns, resolveTaskModelClient, modelName };

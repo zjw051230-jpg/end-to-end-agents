@@ -1,4 +1,6 @@
 const express = require("express");
+const fs = require("node:fs");
+const path = require("node:path");
 const { loadSkills } = require("../ai/skills/skillLoader");
 const { loadProjectSkills } = require("../ai/skills/projectSkillLoader");
 const { SkillRegistry } = require("../ai/skills/skillRegistry");
@@ -24,6 +26,7 @@ const { createWorkspacePolicy } = require("../ai/workspace/workspacePolicy");
 const { chatCompletion } = require("../ai/model/openaiCompatibleClient");
 const { createRunController } = require("../runtime/runController");
 const { TERMINAL_STATUSES } = require("../runtime/runReducer");
+const { CODING_EVAL_TASKS, ABLATION_ARMS } = require("../ai/evaluation/coding");
 
 function createAiRouter({ config, taskStore, runController } = {}) {
   const router = express.Router();
@@ -61,6 +64,18 @@ function createAiRouter({ config, taskStore, runController } = {}) {
       skillLayers: [...new Set(projectSkills.map((skill) => skill.type))],
       skills: skills.map(({ id, name, requirementType }) => ({ id, name, requirementType })),
     });
+  });
+
+  router.get("/eval/tasks", (req, res) => {
+    res.json({
+      tasks: CODING_EVAL_TASKS.map(({ id, title, difficulty, category, requirement }) => ({ id, title, difficulty, category, requirement })),
+      arms: ABLATION_ARMS,
+    });
+  });
+
+  router.get("/eval/reports", (req, res) => {
+    const reports = readEvalReports(config.projectRoot, [config.llm?.apiKey, config.ark?.apiKey]);
+    res.json({ reports, latest: reports[0] || null });
   });
 
   router.get("/skills", (req, res) => {
@@ -425,6 +440,71 @@ function createAiRouter({ config, taskStore, runController } = {}) {
   });
 
   return router;
+}
+
+function readEvalReports(projectRoot, configuredSecrets = []) {
+  const root = path.resolve(projectRoot || process.cwd());
+  const runsDirectory = path.join(root, ".ai-runs");
+  let directoryStats;
+  let realRoot;
+  let realRunsDirectory;
+  try {
+    directoryStats = fs.lstatSync(runsDirectory);
+    if (!directoryStats.isDirectory() || directoryStats.isSymbolicLink()) return [];
+    realRoot = fs.realpathSync(root);
+    realRunsDirectory = fs.realpathSync(runsDirectory);
+    const relativeRunsDirectory = path.relative(realRoot, realRunsDirectory);
+    if (!relativeRunsDirectory || relativeRunsDirectory === ".." || relativeRunsDirectory.startsWith(`..${path.sep}`) || path.isAbsolute(relativeRunsDirectory)) return [];
+  } catch {
+    return [];
+  }
+
+  const entries = [];
+  try {
+    for (const entry of fs.readdirSync(realRunsDirectory, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^eval-[A-Za-z0-9._-]+\.json$/.test(entry.name)) continue;
+      const filePath = path.join(realRunsDirectory, entry.name);
+      try {
+        const stats = fs.lstatSync(filePath);
+        if (!stats.isFile() || stats.isSymbolicLink()) continue;
+        const realFilePath = fs.realpathSync(filePath);
+        if (path.dirname(realFilePath) !== realRunsDirectory) continue;
+        entries.push({ filePath: realFilePath, mtimeMs: stats.mtimeMs, name: entry.name });
+      } catch {
+        // Ignore a report that disappears or changes type while the directory is read.
+      }
+    }
+  } catch {
+    return [];
+  }
+  entries.sort((left, right) => right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name, "en"));
+
+  const secrets = configuredSecrets.filter((secret) => typeof secret === "string" && secret.length > 0);
+  const reports = [];
+  for (const entry of entries) {
+    try {
+      const report = JSON.parse(fs.readFileSync(entry.filePath, "utf8"));
+      if (!report || typeof report !== "object" || Array.isArray(report)) continue;
+      reports.push(sanitizeEvalReport(report, secrets));
+      if (reports.length >= 20) break;
+    } catch {
+      // Corrupt reports are omitted so one bad file cannot break the read-only endpoint.
+    }
+  }
+  return reports;
+}
+
+function sanitizeEvalReport(value, secrets, keyName = "") {
+  if (/(?:api[_-]?key|authorization|secret)/i.test(keyName)) return undefined;
+  if (typeof value === "string") {
+    return secrets.reduce((text, secret) => text.split(secret).join("[REDACTED]"), value);
+  }
+  if (Array.isArray(value)) return value.map((item) => sanitizeEvalReport(item, secrets)).filter((item) => item !== undefined);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !/(?:api[_-]?key|authorization|secret)/i.test(key))
+    .map(([key, item]) => [key, sanitizeEvalReport(item, secrets, key)])
+    .filter(([, item]) => item !== undefined));
 }
 
 function isAlgorithmTask(task) {

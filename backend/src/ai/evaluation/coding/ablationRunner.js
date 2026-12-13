@@ -1,0 +1,543 @@
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createWorkspaceManager, resolveTarget, createWorkspacePolicy } = require("../../workspace");
+const { createToolRuntime, TOOL_SCHEMAS } = require("../../tools/toolRegistry");
+const { listFiles, searchCode, readFile } = require("../../tools/fileTools");
+const { buildCompactRepoMap } = require("../../context/repoMap");
+const { tokenize } = require("../../context/retriever");
+const { createRunBudget, DEFAULT_RUN_BUDGETS } = require("../../orchestration/runBudget");
+const { runVerificationAsync } = require("../../verification/verifier");
+const { resolveVerificationProfiles } = require("../../verification");
+const { createModelClient, createScriptedProvider, encodeToolResultMessage } = require("../../model");
+const { runHiddenAcceptance } = require("./acceptanceRunner");
+const { aggregateEvalMetrics } = require("./metrics");
+const { getCodingEvalTasks } = require("./taskManifest");
+const { runOneTask, defaultT01Turns } = require("./codingEvalRunner");
+
+const ABLATION_ARMS = Object.freeze(["single-shot", "search-edit", "full-repair"]);
+const SEARCH_EDIT_TOOLS = Object.freeze(["list_files", "search_code", "read_file", "edit_file", "create_file", "git_diff", "finish"]);
+const SINGLE_SHOT_TOOLS = Object.freeze(["edit_file", "create_file"]);
+const DEFAULT_ABLATION_BUDGETS = Object.freeze({ ...DEFAULT_RUN_BUDGETS, maxTurns: 24, maxExploreTurns: 6, maxToolCalls: 50, maxRepairRounds: 3, maxDurationMs: 240000 });
+
+async function runAblationSuite({
+  projectRoot,
+  config = {},
+  taskIds,
+  arms = ABLATION_ARMS,
+  trials = 1,
+  mode = "scripted",
+  modelClient,
+  scriptedProvidersByArmAndTask = {},
+  budgets = {},
+  keepWorkspaces = false,
+  outFile,
+} = {}) {
+  if (mode !== "scripted" && mode !== "live") throw new TypeError('mode must be "scripted" or "live"');
+  if (!Array.isArray(arms) || arms.length === 0 || arms.some((arm) => !ABLATION_ARMS.includes(arm)) || new Set(arms).size !== arms.length) {
+    throw new TypeError("arms must contain one or more unique supported ablation arms");
+  }
+  if (!Number.isInteger(trials) || trials < 1) throw new TypeError("trials must be a positive integer");
+
+  const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
+  const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
+  const suiteModelClient = modelClient || (mode === "live" ? createModelClient({ config: runtimeConfig }) : undefined);
+  const tasks = getCodingEvalTasks(taskIds);
+  const taskIdsResolved = tasks.map((task) => task.id);
+  const startedAt = new Date().toISOString();
+  const evaluationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "coding-eval-ablation-"));
+  const sharedWorkspaceManager = createWorkspaceManager({
+    projectRoot: resolvedProjectRoot,
+    workspacesRoot: path.join(evaluationRoot, "workspaces"),
+  });
+  const secrets = [runtimeConfig.llm?.apiKey, runtimeConfig.ark?.apiKey].filter((value) => typeof value === "string" && value.length > 0);
+  const sharedModelName = resolveSharedModelName(suiteModelClient, runtimeConfig, mode)
+    || resolveScriptedModelName(scriptedProvidersByArmAndTask)
+    || (mode === "scripted" ? "scripted-mock" : "configured-live-model");
+  const effectiveBudgets = { ...DEFAULT_ABLATION_BUDGETS, ...(budgets || {}) };
+  const resultsByArm = Object.fromEntries(arms.map((arm) => [arm, []]));
+
+  try {
+    for (const arm of arms) {
+      for (const task of tasks) {
+        for (let trialIndex = 0; trialIndex < trials; trialIndex += 1) {
+          const runTag = `${arm}-${task.id}-trial-${trialIndex + 1}`;
+          const scriptedProvider = resolveArmScriptedProvider({
+            scriptedProvidersByArmAndTask,
+            arm,
+            taskId: task.id,
+            trialIndex,
+            trials,
+          });
+          let result;
+          if (arm === "full-repair") {
+            const provider = scriptedProvider === undefined && mode === "scripted" && !modelClient && task.id === "T01"
+              ? defaultT01Turns()
+              : scriptedProvider;
+            result = await runOneTask({
+              task,
+              projectRoot: resolvedProjectRoot,
+              config: runtimeConfig,
+              mode,
+              modelClient: suiteModelClient,
+              scriptedProvider: provider,
+              budgets: { ...effectiveBudgets, ...(task.budgets || {}) },
+              keepWorkspaces: keepWorkspaces === true,
+              evaluationRoot: path.join(evaluationRoot, "runs"),
+              secrets,
+              workspaceManager: sharedWorkspaceManager,
+              runTag,
+            });
+          } else {
+            result = await runSimpleArmTrial({
+              arm,
+              task,
+              trialIndex,
+              projectRoot: resolvedProjectRoot,
+              config: runtimeConfig,
+              workspaceManager: sharedWorkspaceManager,
+              modelClient: suiteModelClient,
+              scriptedProvider,
+              mode,
+              budgets: { ...effectiveBudgets, ...(task.budgets || {}) },
+              runTag,
+              keepWorkspaces: keepWorkspaces === true,
+              secrets,
+            });
+          }
+          resultsByArm[arm].push(redact({
+            ...result,
+            id: task.id,
+            taskId: task.id,
+            trial: trialIndex + 1,
+            arm,
+            model: sharedModelName,
+          }, secrets));
+        }
+      }
+    }
+  } finally {
+    if (!keepWorkspaces) fs.rmSync(evaluationRoot, { recursive: true, force: true });
+  }
+
+  const finishedAt = new Date().toISOString();
+  const byArm = {};
+  const comparison = [];
+  for (const arm of arms) {
+    const metrics = aggregateEvalMetrics({ results: resultsByArm[arm], mode, model: sharedModelName, arm, trials });
+    const suiteReport = {
+      runner: "codingEvalRunner",
+      mode,
+      arm,
+      trials,
+      model: sharedModelName,
+      startedAt,
+      finishedAt,
+      metrics,
+      results: resultsByArm[arm],
+    };
+    byArm[arm] = suiteReport;
+    comparison.push({ arm, metrics });
+  }
+
+  const matrix = tasks.map((task) => {
+    const armResults = {};
+    for (const arm of arms) {
+      const trialResults = resultsByArm[arm].filter((result) => result.taskId === task.id);
+      armResults[arm] = summarizeMatrixTrials(trialResults);
+    }
+    return { taskId: task.id, title: task.title, difficulty: task.difficulty, arms: armResults };
+  });
+
+  const report = redact({
+    runner: "ablationRunner",
+    mode,
+    model: sharedModelName,
+    startedAt,
+    finishedAt,
+    taskIds: taskIdsResolved,
+    arms: [...arms],
+    trials,
+    comparison,
+    byArm,
+    matrix,
+  }, secrets);
+  if (outFile) {
+    const absoluteOutFile = path.resolve(outFile);
+    report.outFile = absoluteOutFile;
+    fs.mkdirSync(path.dirname(absoluteOutFile), { recursive: true });
+    fs.writeFileSync(absoluteOutFile, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+  }
+  return report;
+}
+
+async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, workspaceManager, modelClient, scriptedProvider, mode, budgets, runTag, keepWorkspaces, secrets }) {
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const runId = `eval-${task.id.toLowerCase()}-${runTag}-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`;
+  const target = resolveTarget({ config, projectRoot, env: {} });
+  let workspace = null;
+  let executionError = null;
+  let hiddenAcceptance = unavailableAcceptance("WORKSPACE_UNAVAILABLE");
+  let publicRegression = unavailableRegression("WORKSPACE_UNAVAILABLE");
+  let execution = { status: "failed", usage: emptyUsage(), scopeViolations: 0, repairRounds: 0 };
+  let policy = null;
+  let profiles = null;
+
+  try {
+    workspace = await workspaceManager.prepareWorkspace({ runId, target });
+    policy = createWorkspacePolicy({ workspaceRoot: workspace.workspacePath });
+    if (workspace.ownershipMarker) policy.forbiddenSegments.add(workspace.ownershipMarker);
+  } catch (error) {
+    executionError = safeError(error, secrets);
+  }
+
+  if (workspace?.workspacePath) {
+    try {
+      profiles = resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
+      const client = resolveArmModelClient({ mode, modelClient, scriptedProvider, task, config, arm });
+      execution = arm === "single-shot"
+        ? await runSingleShot({ task, workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, policy, profiles, modelClient: client, budgets })
+        : await runSearchEdit({ task, workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, policy, profiles, modelClient: client, budgets });
+    } catch (error) {
+      executionError = executionError || safeError(error, secrets);
+    }
+    try {
+      hiddenAcceptance = await runHiddenAcceptance({
+        workspaceRoot: workspace.workspacePath,
+        acceptanceTestPath: path.resolve(projectRoot, task.acceptanceTestPath),
+      });
+    } catch (error) {
+      hiddenAcceptance = unavailableAcceptance(error?.code || "ACCEPTANCE_LAUNCH_FAILED");
+    }
+    try {
+      profiles = profiles || resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
+      publicRegression = await runPublicRegression({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profiles });
+    } catch (error) {
+      publicRegression = { ...unavailableRegression(error?.code || "REGRESSION_LAUNCH_FAILED"), message: String(error?.message || error) };
+    }
+  }
+
+  if (workspace && !keepWorkspaces) {
+    try { workspaceManager.cleanupWorkspace(runId); } catch (error) { executionError = executionError || safeError(error, secrets); }
+  }
+
+  const verified = publicRegression.passed === true;
+  const accepted = hiddenAcceptance.passed === true;
+  return redact({
+    id: task.id,
+    taskId: task.id,
+    trial: trialIndex + 1,
+    title: task.title,
+    difficulty: task.difficulty,
+    category: task.category,
+    arm,
+    mode,
+    status: execution.status === "finished" && verified && accepted ? "verified" : execution.status === "finished" ? "evaluated" : "failed",
+    verified,
+    accepted,
+    passed: verified && accepted,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAtMs,
+    baseCommit: workspace?.baseCommit || null,
+    usage: execution.usage || emptyUsage(),
+    repairRounds: execution.repairRounds || 0,
+    scopeViolations: execution.scopeViolations || 0,
+    hiddenAcceptance,
+    publicRegression,
+    ...(keepWorkspaces && workspace?.workspacePath ? { workspacePath: workspace.workspacePath } : {}),
+    error: executionError,
+  }, secrets);
+}
+
+async function runSingleShot({ task, workspaceRoot, baseCommit, policy, profiles, modelClient, budgets }) {
+  const runtime = createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, mode: "coding" });
+  const context = buildSingleShotContext({ task, workspaceRoot, policy });
+  const budget = createRunBudget({ ...budgets, maxTurns: 1, maxExploreTurns: 0, maxRepairRounds: 0 });
+  const usage = emptyUsage();
+  let scopeViolations = 0;
+  budget.recordTurn("coding");
+  const turnStartedAt = Date.now();
+  const turn = await modelClient.completeTurn({
+    messages: [
+      { role: "system", content: "You are a coding agent working in an isolated Patchboard workspace. Make the requested change in this one turn. Use only the supplied edit_file and create_file tools. Do not request verification or exploration." },
+      { role: "user", content: context },
+    ],
+    tools: TOOL_SCHEMAS.coding.filter((tool) => SINGLE_SHOT_TOOLS.includes(tool.function.name)),
+    toolChoice: "auto",
+  });
+  usage.turns = 1;
+  usage.latencyMs = numeric(turn?.latencyMs ?? turn?.usage?.latencyMs, Date.now() - turnStartedAt);
+  addUsage(usage, turn?.usage);
+  const assistant = turn?.assistantMessage || {};
+  const calls = Array.isArray(assistant.tool_calls) ? assistant.tool_calls : [];
+  if (calls.length) {
+    for (const call of calls) {
+      usage.toolCalls += 1;
+      const name = String(call?.function?.name || "");
+      const args = parseArguments(call?.function?.arguments);
+      let result;
+      if (!SINGLE_SHOT_TOOLS.includes(name)) {
+        result = { ok: false, errorCode: "TOOL_NOT_ALLOWED", message: `${name || "tool"} is not allowed in single-shot mode` };
+      } else {
+        result = runtime.executeToolCall(name, args);
+      }
+      if (result?.errorCode === "SCOPE_DENIED") scopeViolations += 1;
+    }
+  } else {
+    const payload = parseEditPayload(assistant.content);
+    for (const item of payload) {
+      usage.toolCalls += 1;
+      const result = item.type === "create_file"
+        ? runtime.executeToolCall("create_file", item.args)
+        : runtime.executeToolCall("edit_file", item.args);
+      if (result?.errorCode === "SCOPE_DENIED") scopeViolations += 1;
+    }
+  }
+  return { status: calls.length || parseEditPayload(assistant.content).length ? "finished" : "incomplete", usage, scopeViolations, repairRounds: 0 };
+}
+
+async function runSearchEdit({ task, workspaceRoot, baseCommit, policy, profiles, modelClient, budgets }) {
+  const runtime = createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, mode: "coding" });
+  const allowedSchemas = TOOL_SCHEMAS.coding.filter((tool) => SEARCH_EDIT_TOOLS.includes(tool.function.name));
+  const budget = createRunBudget({ ...budgets, maxRepairRounds: 0 });
+  const usage = emptyUsage();
+  const messages = [{
+    role: "user",
+    content: [
+      "Explore the repository with the read tools, then implement the requirement using only the listed workspace tools. Run no tests and do not call run_verification. Call finish when your edits are complete.",
+      `Task: ${task.requirement}`,
+    ].join("\n\n"),
+  }];
+  let scopeViolations = 0;
+  let finished = false;
+
+  while (budget.check("coding").ok) {
+    budget.recordTurn("coding");
+    const turnStartedAt = Date.now();
+    const turn = await modelClient.completeTurn({
+      messages: [{ role: "system", content: "You are a bounded repository editing agent. Use only the tools in this request; run_verification is unavailable." }, ...messages],
+      tools: allowedSchemas,
+      toolChoice: "auto",
+    });
+    usage.turns += 1;
+    usage.latencyMs += numeric(turn?.latencyMs ?? turn?.usage?.latencyMs, Date.now() - turnStartedAt);
+    addUsage(usage, turn?.usage);
+    const assistant = turn?.assistantMessage || { role: "assistant", content: "" };
+    messages.push(assistant);
+    const calls = Array.isArray(assistant.tool_calls) ? assistant.tool_calls : [];
+    if (!calls.length) {
+      if (turn?.finishReason === "stop") finished = true;
+      break;
+    }
+
+    let stopAfterTurn = false;
+    for (const call of calls) {
+      const name = String(call?.function?.name || "");
+      const args = parseArguments(call?.function?.arguments);
+      budget.recordToolCall();
+      usage.toolCalls += 1;
+      let result;
+      if (!SEARCH_EDIT_TOOLS.includes(name)) {
+        result = { ok: false, errorCode: "TOOL_NOT_ALLOWED", message: `${name || "tool"} is not allowed in search-edit mode` };
+      } else if (name === "finish") {
+        result = { ok: true, finished: true };
+        finished = true;
+        stopAfterTurn = true;
+      } else {
+        result = runtime.executeToolCall(name, args);
+      }
+      if (result?.errorCode === "SCOPE_DENIED") scopeViolations += 1;
+      messages.push(encodeToolResultMessage({ toolCallId: String(call?.id || ""), name, result }));
+      if (stopAfterTurn) break;
+    }
+    if (stopAfterTurn) break;
+  }
+  return { status: finished ? "finished" : "incomplete", usage, scopeViolations, repairRounds: 0 };
+}
+
+function buildSingleShotContext({ task, workspaceRoot, policy }) {
+  const repoMap = buildCompactRepoMap({ workspaceRoot, policy, maxChars: 3000 });
+  const terms = tokenize(task.requirement).filter((term) => term.length >= 3 && !STOP_WORDS.has(term)).slice(0, 16);
+  const fileScores = new Map();
+  for (const term of terms) {
+    const result = searchCode({ workspaceRoot, query: term, limit: 80, policy });
+    for (const match of result.matches || []) fileScores.set(match.path, (fileScores.get(match.path) || 0) + 1);
+  }
+  const pathKeywords = [...new Set((String(task.requirement).match(/[A-Za-z][A-Za-z0-9]*/g) || [])
+    .filter((term) => term.length >= 7)
+    .map((term) => term.toLocaleLowerCase("en")))];
+  const listed = listFiles({ workspaceRoot, depth: 12, limit: 2000, policy });
+  for (const entry of listed.entries || []) {
+    if (entry.type !== "file") continue;
+    const normalizedPath = entry.path.toLocaleLowerCase("en").replace(/[^a-z0-9]/g, "");
+    for (const keyword of pathKeywords) {
+      const normalizedKeyword = keyword.replace(/[^a-z0-9]/g, "");
+      if (normalizedPath.includes(normalizedKeyword)) fileScores.set(entry.path, (fileScores.get(entry.path) || 0) + 8);
+    }
+  }
+  const topPaths = [...fileScores.entries()]
+    .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0], "en"))
+    .slice(0, 4)
+    .map(([relativePath]) => relativePath);
+  const excerpts = topPaths.map((relativePath) => {
+    const content = readFile({ workspaceRoot, relativePath, maxLines: 100, policy });
+    return content.ok
+      ? { relativePath, contentHash: content.contentHash, excerpt: content.content.slice(0, 5000) }
+      : null;
+  }).filter(Boolean);
+  return [
+    "Implement the task in one model turn using only the supplied edit_file/create_file tools.",
+    `Task: ${task.requirement}`,
+    `Compact Repo Map:\n${repoMap.text}`,
+    `Top keyword-matched file excerpts with current hashes:\n${JSON.stringify(excerpts)}`,
+    "Use each file's contentHash as expectedHash. Return direct edits as tool calls; no follow-up turn is available.",
+  ].join("\n\n");
+}
+
+async function runPublicRegression({ workspaceRoot, baseCommit, profiles }) {
+  try {
+    const receipt = await runVerificationAsync({ workspaceRoot, baseCommit, profileId: "full", profiles });
+    return {
+      passed: receipt.passed === true,
+      exitCode: receipt.exitCode,
+      timedOut: receipt.timedOut,
+      testsExecuted: receipt.testsExecuted,
+      testsPassed: receipt.testsPassed,
+      testsFailed: receipt.testsFailed,
+      testsSkipped: receipt.testsSkipped,
+      durationMs: receipt.durationMs,
+      failureReason: receipt.failureReason,
+      stdoutTail: receipt.stdoutTail,
+      stderrTail: receipt.stderrTail,
+    };
+  } catch (error) {
+    return { ...unavailableRegression(error?.code || "REGRESSION_LAUNCH_FAILED"), message: String(error?.message || error) };
+  }
+}
+
+function resolveArmModelClient({ mode, modelClient, scriptedProvider, task, config, arm }) {
+  if (mode === "live") return modelClient || createModelClient({ config });
+  if (scriptedProvider !== undefined) {
+    if (typeof scriptedProvider.completeTurn === "function") return scriptedProvider;
+    if (Array.isArray(scriptedProvider)) {
+      return createModelClient({ config, provider: createScriptedProvider(scriptedProvider, { model: "scripted-mock" }) });
+    }
+    throw new TypeError(`Scripted provider for ${arm}/${task.id} must be a provider or turn array`);
+  }
+  if (modelClient) return modelClient;
+  if (arm === "full-repair" && task.id === "T01") {
+    return createModelClient({ config, provider: createScriptedProvider(defaultT01Turns(), { model: "scripted-mock" }) });
+  }
+  return createModelClient({ config, provider: createScriptedProvider([], { model: "scripted-mock" }) });
+}
+
+function resolveArmScriptedProvider({ scriptedProvidersByArmAndTask, arm, taskId, trialIndex, trials }) {
+  const source = scriptedProvidersByArmAndTask || {};
+  let value = source?.[arm]?.[taskId] ?? source?.[`${arm}:${taskId}`] ?? source?.[`${arm}.${taskId}`];
+  if (value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.trials)) value = value.trials;
+  if (Array.isArray(value) && value.length === trials && value.every((item) => Array.isArray(item) || typeof item?.completeTurn === "function")) {
+    return value[trialIndex];
+  }
+  return value;
+}
+
+function summarizeMatrixTrials(results) {
+  if (results.length === 0) return { passed: false, verified: false, accepted: false, repairRounds: 0, turns: 0, totalTokens: 0, durationMs: 0, status: "missing" };
+  return {
+    passed: results.length > 0 && results.every((result) => result.passed === true),
+    verified: results.every((result) => result.verified === true),
+    accepted: results.every((result) => result.accepted === true),
+    repairRounds: results.reduce((sum, result) => sum + numeric(result.repairRounds), 0),
+    turns: results.reduce((sum, result) => sum + numeric(result.usage?.turns), 0),
+    totalTokens: results.reduce((sum, result) => sum + numeric(result.usage?.totalTokens), 0),
+    durationMs: results.reduce((sum, result) => sum + numeric(result.durationMs), 0),
+    status: results.every((result) => result.status === "verified") ? "verified" : results.every((result) => result.status === "evaluated") ? "evaluated" : "failed",
+  };
+}
+
+function resolveSharedModelName(client, config, mode) {
+  const name = client?.provider?.model || client?.model || config?.llm?.model || config?.ark?.model;
+  return name ? String(name) : "";
+}
+
+function resolveScriptedModelName(scriptedProvidersByArmAndTask) {
+  const names = new Set();
+  function visit(value) {
+    if (!value || typeof value !== "object") return;
+    if (!Array.isArray(value) && typeof value.completeTurn === "function" && typeof value.model === "string" && value.model) {
+      names.add(value.model);
+      return;
+    }
+    if (Array.isArray(value)) value.forEach(visit);
+    else Object.values(value).forEach(visit);
+  }
+  visit(scriptedProvidersByArmAndTask);
+  if (names.size > 1) throw new TypeError("all scripted ablation providers must use the same model name");
+  return [...names][0] || "";
+}
+
+function parseArguments(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  try {
+    const parsed = JSON.parse(String(value ?? "{}"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseEditPayload(value) {
+  try {
+    const parsed = JSON.parse(String(value || ""));
+    const changes = Array.isArray(parsed) ? parsed : parsed.edits || parsed.changes || [];
+    return changes.filter((change) => change && typeof change.relativePath === "string").map((change) => ({
+      type: change.type === "create_file" || Object.hasOwn(change, "content") ? "create_file" : "edit_file",
+      args: change.type === "create_file" || Object.hasOwn(change, "content")
+        ? { relativePath: change.relativePath, content: change.content }
+        : { relativePath: change.relativePath, expectedHash: change.expectedHash, edits: change.edits },
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function addUsage(target, source = {}) {
+  target.promptTokens += numeric(source.promptTokens ?? source.prompt_tokens);
+  target.completionTokens += numeric(source.completionTokens ?? source.completion_tokens);
+  target.totalTokens += numeric(source.totalTokens ?? source.total_tokens);
+  target.cachedTokens += numeric(source.cachedTokens ?? source.cached_tokens);
+}
+
+function numeric(value, fallback = 0) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function emptyUsage() {
+  return { turns: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, latencyMs: 0 };
+}
+
+function unavailableAcceptance(failureReason) {
+  return { passed: false, exitCode: null, timedOut: false, testsExecuted: 0, testsPassed: 0, testsFailed: 0, testsSkipped: 0, durationMs: 0, stdoutTail: "", stderrTail: "", failureReason };
+}
+
+function unavailableRegression(failureReason) {
+  return { passed: false, exitCode: null, timedOut: false, testsExecuted: 0, testsPassed: 0, testsFailed: 0, testsSkipped: 0, durationMs: 0, failureReason };
+}
+
+function safeError(error, secrets) {
+  return redact({ code: error?.code || null, message: String(error?.message || error || "Unknown error").slice(0, 1000) }, secrets);
+}
+
+function redact(value, secrets) {
+  if (typeof value === "string") return secrets.reduce((text, secret) => text.split(secret).join("[REDACTED]"), value);
+  if (Array.isArray(value)) return value.map((item) => redact(item, secrets));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secrets)]));
+}
+
+const STOP_WORDS = new Set(["the", "and", "with", "from", "that", "this", "into", "when", "where", "must", "should", "support", "issue", "issues", "patchboard", "existing", "while", "update", "add"]);
+
+module.exports = { ABLATION_ARMS, runAblationSuite };

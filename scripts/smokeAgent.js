@@ -2,10 +2,10 @@
 const crypto = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
-const { runCodingEvalSuite } = require("../backend/src/ai/evaluation/coding");
+const { runCodingEvalSuite, runAblationSuite, ABLATION_ARMS } = require("../backend/src/ai/evaluation/coding");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
-const ALL_TASKS = ["T01", "T03", "T04"];
+const ALL_TASKS = ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08"];
 
 async function main(argv = process.argv.slice(2)) {
   const options = parseArguments(argv);
@@ -16,13 +16,32 @@ async function main(argv = process.argv.slice(2)) {
     ? path.resolve(options.out)
     : path.join(os.tmpdir(), `coding-eval-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`);
 
-  const report = await runCodingEvalSuite({
-    projectRoot: PROJECT_ROOT,
-    config,
-    taskIds: options.tasks,
-    mode: options.mode,
-    outFile,
-  });
+  const report = options.ablation
+    ? await runAblationSuite({
+      projectRoot: PROJECT_ROOT,
+      config,
+      taskIds: options.tasks,
+      arms: options.arms,
+      trials: options.trials,
+      mode: options.mode,
+      outFile,
+    })
+    : await runCodingEvalSuite({
+      projectRoot: PROJECT_ROOT,
+      config,
+      taskIds: options.tasks,
+      mode: options.mode,
+      outFile,
+    });
+
+  if (options.ablation) {
+    process.stdout.write(`Coding agent ablation (${report.mode}; ${report.trials} trial(s))\n`);
+    for (const row of report.comparison) {
+      process.stdout.write(`  ${row.arm}: ${row.metrics.passedCount}/${row.metrics.taskCount} trial-task runs passed; pass^k ${row.metrics.passPowK.ratio}\n`);
+    }
+    process.stdout.write(`JSON report: ${outFile}\n`);
+    return report.matrix.length > 0 && report.matrix.every((row) => options.arms.every((arm) => row.arms[arm]?.passed)) ? 0 : 1;
+  }
 
   const passedCount = report.metrics.passedCount;
   const taskCount = report.metrics.taskCount;
@@ -42,7 +61,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 function parseArguments(argv) {
-  const options = { mode: "scripted", tasks: ["T01"], out: null };
+  const options = { mode: "scripted", tasks: ["T01"], out: null, ablation: false, arms: [...ABLATION_ARMS], trials: 1 };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--mode") {
@@ -53,6 +72,14 @@ function parseArguments(argv) {
       options.tasks = parseTaskList(value);
     } else if (argument === "--all") {
       options.tasks = [...ALL_TASKS];
+    } else if (argument === "--ablation") {
+      options.ablation = true;
+    } else if (argument === "--arms") {
+      options.arms = parseArmList(requiredValue(argv, ++index, argument));
+    } else if (argument === "--trials") {
+      const value = Number(requiredValue(argv, ++index, argument));
+      if (!Number.isInteger(value) || value < 1) throw new Error("--trials must be a positive integer");
+      options.trials = value;
     } else if (argument === "--out") {
       options.out = requiredValue(argv, ++index, argument);
     } else {
@@ -62,6 +89,15 @@ function parseArguments(argv) {
   const unknown = options.tasks.filter((id) => !ALL_TASKS.includes(id));
   if (unknown.length) throw new Error(`Unknown task id: ${unknown.join(", ")}`);
   return options;
+}
+
+function parseArmList(value) {
+  const arms = value.split(",").map((arm) => arm.trim()).filter(Boolean);
+  if (!arms.length) throw new Error("--arms requires at least one arm");
+  if (new Set(arms).size !== arms.length) throw new Error("--arms cannot contain duplicate arm names");
+  const unknown = arms.filter((arm) => !ABLATION_ARMS.includes(arm));
+  if (unknown.length) throw new Error(`Unknown ablation arm: ${unknown.join(", ")}`);
+  return arms;
 }
 
 function parseTaskList(value) {
