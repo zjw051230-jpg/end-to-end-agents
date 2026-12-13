@@ -180,6 +180,91 @@ describe("OpenAI-compatible model provider", () => {
     expect(stripThinkTags("before <think>remove me</think> after")).toBe("before  after");
   });
 
+  it("redacts incomplete reasoning from public traces", () => {
+    const assistantMessage = normalizeAssistantMessage({
+      content: "Visible <THINK>outer <think>nested</think> still hidden",
+      tool_calls: [{ id: "call-1", function: { name: "lookup", arguments: '{"q":"<think>secret' } }],
+    });
+    const privateProtocol = JSON.stringify(assistantMessage);
+    const trace = sanitizeForPublicTrace({ assistantMessage });
+
+    expect(trace.content).toBe("Visible");
+    expect(trace.toolCalls[0].arguments).toBe('{"q":"');
+    expect(JSON.stringify(assistantMessage)).toBe(privateProtocol);
+    expect(stripThinkTags("a <think>x <think>y</think> z</think> b")).toBe("a  b");
+  });
+
+  it("rejects invalid and duplicate provider tool-call IDs", () => {
+    for (const toolCalls of [
+      [{ function: { name: "a", arguments: "{}" } }],
+      [{ id: "  ", function: { name: "a", arguments: "{}" } }],
+      [
+        { id: "same", function: { name: "a", arguments: "{}" } },
+        { id: "same", function: { name: "b", arguments: "{}" } },
+      ],
+    ]) {
+      expect(() => normalizeAssistantMessage({ content: null, tool_calls: toolCalls }))
+        .toThrow(expect.objectContaining({ code: "INVALID_TOOL_CALL_ID" }));
+    }
+  });
+
+  it("aborts during a pending retry callback", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    let signalCallbackStarted;
+    const callbackStarted = new Promise((resolve) => { signalCallbackStarted = resolve; });
+    const pending = withRetry(async () => {
+      calls += 1;
+      throw Object.assign(new Error("busy"), { status: 503 });
+    }, {
+      maxRetries: 1,
+      signal: controller.signal,
+      onRetry: () => {
+        signalCallbackStarted();
+        return new Promise(() => {});
+      },
+    });
+
+    await callbackStarted;
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: "MODEL_ABORTED" });
+    expect(calls).toBe(1);
+  });
+
+  it("falls back on a malformed primary response", async () => {
+    const primary = providerWith(async () => makeResponse({ choices: [] }), { maxRetries: 0 });
+    const fallback = createScriptedProvider([{
+      configured: true,
+      assistantMessage: { role: "assistant", content: "backup" },
+    }], { model: "backup" });
+    const client = createModelClient({ provider: primary, fallbackProvider: fallback });
+
+    await expect(primary.completeTurn({ messages: [] })).rejects.toMatchObject({ code: "INVALID_MODEL_RESPONSE" });
+    const turn = await client.completeTurn({ messages: [] });
+    expect(turn).toMatchObject({ fallbackUsed: true, assistantMessage: { content: "backup" } });
+  });
+
+  it("handles cancellation and observer rejection during fallback", async () => {
+    const primary = { completeTurn: async () => { throw new Error("primary failed"); } };
+    const fallback = { completeTurn: vi.fn(async () => ({ assistantMessage: { content: "backup" } })) };
+    const rejectingObserver = createModelClient({
+      provider: primary,
+      fallbackProvider: fallback,
+      onModelEvent: async () => { throw new Error("observer failed"); },
+    });
+    await expect(rejectingObserver.completeTurn({})).resolves.toMatchObject({ fallbackUsed: true });
+
+    const controller = new AbortController();
+    const cancellingClient = createModelClient({
+      provider: primary,
+      fallbackProvider: fallback,
+      onModelEvent: async () => { controller.abort(); },
+    });
+    await expect(cancellingClient.completeTurn({ signal: controller.signal }))
+      .rejects.toMatchObject({ code: "MODEL_ABORTED" });
+    expect(fallback.completeTurn).toHaveBeenCalledOnce();
+  });
+
   it.each([429, 503])("retries HTTP %i and returns its retry count", async (status) => {
     let calls = 0;
     const sleepImpl = vi.fn(async () => {});
@@ -299,8 +384,37 @@ describe("OpenAI-compatible model provider", () => {
     expect(configured).toEqual({
       configured: true,
       content: "hello",
-      usage: { promptTokens: 4, completionTokens: 2, totalTokens: 6, cachedTokens: 1, reasoningTokens: 1 },
+      usage: {
+        prompt_tokens: 4,
+        completion_tokens: 2,
+        total_tokens: 6,
+        prompt_tokens_details: { cached_tokens: 1 },
+        completion_tokens_details: { reasoning_tokens: 1 },
+      },
       latencyMs: expect.any(Number),
+    });
+  });
+
+  it("preserves legacy raw usage", async () => {
+    const rawUsage = { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6, vendor_counter: 8 };
+    const fetchImpl = async () => makeResponse({
+      choices: [{ message: { content: "hello" } }],
+      usage: rawUsage,
+    });
+    const legacy = await chatCompletion({
+      llm: { apiKey: "key", model: "model", baseUrl: "https://model.example/v1" },
+      messages: [],
+      fetchImpl,
+    });
+    const native = await providerWith(fetchImpl).completeTurn({ messages: [] });
+
+    expect(legacy.usage).toEqual(rawUsage);
+    expect(native.usage).toEqual({
+      promptTokens: 4,
+      completionTokens: 2,
+      totalTokens: 6,
+      cachedTokens: 0,
+      reasoningTokens: 0,
     });
   });
 });

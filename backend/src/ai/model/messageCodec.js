@@ -1,10 +1,18 @@
 function normalizeToolCalls(rawToolCalls) {
   if (!Array.isArray(rawToolCalls)) return [];
+  const ids = new Set();
   return rawToolCalls.map((rawCall) => {
     const fn = rawCall?.function || {};
+    const id = rawCall?.id;
+    if (typeof id !== "string" || !id.trim() || ids.has(id)) {
+      const error = new Error("Provider returned a missing, empty, or duplicate tool-call ID.");
+      error.code = "INVALID_TOOL_CALL_ID";
+      throw error;
+    }
+    ids.add(id);
     const rawArguments = fn.arguments;
     return {
-      id: rawCall?.id ?? "",
+      id,
       type: "function",
       function: {
         name: fn.name ?? "",
@@ -42,7 +50,20 @@ function encodeToolResultMessage({ toolCallId, name, result }) {
 }
 
 function stripThinkTags(text) {
-  return String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+  const input = String(text ?? "");
+  const tagPattern = /<\s*(\/?)\s*think\s*>/gi;
+  let depth = 0;
+  let cursor = 0;
+  let output = "";
+  let match;
+  while ((match = tagPattern.exec(input)) !== null) {
+    if (depth === 0) output += input.slice(cursor, match.index);
+    if (match[1]) depth = Math.max(0, depth - 1);
+    else depth += 1;
+    cursor = tagPattern.lastIndex;
+  }
+  if (depth === 0) output += input.slice(cursor);
+  return output.trim();
 }
 
 function normalizeUsage(rawUsage) {
@@ -66,7 +87,7 @@ function sanitizeForPublicTrace(turn = {}) {
     toolCalls: (assistantMessage.tool_calls || []).map((toolCall) => ({
       id: toolCall.id,
       name: toolCall.function?.name,
-      arguments: toolCall.function?.arguments,
+      arguments: stripThinkTags(toolCall.function?.arguments || ""),
     })),
     hasReasoning: Boolean(assistantMessage.reasoning_content),
     usage: turn.usage || null,

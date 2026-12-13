@@ -106,10 +106,11 @@ function createOpenAICompatibleProvider({
           });
 
           let responsePayload = null;
+          let invalidJson = false;
           try {
             responsePayload = await response.json();
           } catch {
-            responsePayload = null;
+            invalidJson = true;
           }
 
           if (!response.ok) {
@@ -120,7 +121,13 @@ function createOpenAICompatibleProvider({
             error.retryAfterMs = parseRetryAfter(response);
             throw error;
           }
-          return responsePayload || {};
+          if (invalidJson || !responsePayload || !Array.isArray(responsePayload.choices)
+            || !responsePayload.choices[0]?.message || typeof responsePayload.choices[0].message !== "object"
+            || Array.isArray(responsePayload.choices[0].message)) {
+            const error = createModelError("Model returned an invalid response.", "INVALID_MODEL_RESPONSE");
+            throw error;
+          }
+          return responsePayload;
         })();
         return await Promise.race([requestPromise, abortPromise]);
       } catch (error) {
@@ -145,6 +152,7 @@ function createOpenAICompatibleProvider({
       assistantMessage: normalizeAssistantMessage(choice?.message),
       finishReason: choice?.finish_reason || "stop",
       usage: normalizeUsage(payload?.usage),
+      rawUsage: payload?.usage ?? null,
       latencyMs: Date.now() - startedAt,
       retryCount,
     };

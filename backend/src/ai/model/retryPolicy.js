@@ -29,7 +29,7 @@ function computeBackoffMs(attempt, opts = {}) {
 }
 
 function createAbortError(reason) {
-  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  if (reason instanceof Error && reason.name === "AbortError" && reason.code === "MODEL_ABORTED") return reason;
   const error = new Error(reason instanceof Error ? reason.message : "The operation was aborted.");
   error.name = "AbortError";
   error.code = "MODEL_ABORTED";
@@ -76,6 +76,23 @@ async function abortableSleep(ms, sleepImpl, signal) {
   }
 }
 
+async function abortableCallback(callback, signal) {
+  if (signal?.aborted) throw createAbortError(signal.reason);
+  const callbackPromise = Promise.resolve().then(callback);
+  if (!signal) return callbackPromise;
+
+  let onAbort;
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => reject(createAbortError(signal.reason));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([callbackPromise, abortPromise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function withRetry(fn, {
   maxRetries = 2,
   baseDelayMs = 300,
@@ -105,9 +122,11 @@ async function withRetry(fn, {
         retryAfterMs: error.retryAfterMs,
       });
       if (typeof onRetry === "function") {
-        await onRetry({ error, attempt: nextAttempt, retryCount: nextAttempt, delayMs });
+        await abortableCallback(() => onRetry({ error, attempt: nextAttempt, retryCount: nextAttempt, delayMs }), signal);
       }
+      if (signal?.aborted) throw createAbortError(signal.reason);
       await abortableSleep(delayMs, sleepImpl, signal);
+      if (signal?.aborted) throw createAbortError(signal.reason);
       retryCount += 1;
     }
   }

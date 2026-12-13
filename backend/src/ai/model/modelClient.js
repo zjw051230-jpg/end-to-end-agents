@@ -24,14 +24,20 @@ function createModelClient({ config, provider, fallbackProvider, onModelEvent } 
       } catch (error) {
         if (!fallbackProvider || isCallerAbort(error, request?.signal)) throw error;
         try {
-          onModelEvent?.({
+          await Promise.resolve().then(() => onModelEvent?.({
             type: "model.fallback",
             fromModel: primaryProvider.model || "",
             toModel: fallbackProvider.model || "",
             reason: error?.message || String(error),
-          });
+          }));
         } catch {
           // Observability handlers must not prevent the configured fallback from running.
+        }
+        if (request?.signal?.aborted) {
+          const abortError = new Error("The operation was aborted.");
+          abortError.name = "AbortError";
+          abortError.code = "MODEL_ABORTED";
+          throw abortError;
         }
         const turn = await fallbackProvider.completeTurn(request);
         return { ...turn, fallbackUsed: true };

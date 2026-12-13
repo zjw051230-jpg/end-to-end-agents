@@ -28,7 +28,7 @@ async function chatCompletion({ ark, llm, messages, temperature = 0.2, fetchImpl
   return {
     configured: turn.configured,
     content: turn.assistantMessage?.content ?? "",
-    usage: turn.usage,
+    usage: turn.rawUsage ?? turn.usage,
     latencyMs: turn.latencyMs,
   };
 }
