@@ -4,6 +4,8 @@ const { createEventStore } = require("./eventStore");
 const { createRunStore } = require("./runStore");
 const { TERMINAL_STATUSES } = require("./runReducer");
 
+const COMMIT_ELIGIBLE_STATUSES = Object.freeze(["verified", "awaiting_delivery_approval"]);
+
 function createRunController({
   projectRoot = path.resolve(__dirname, "../../.."),
   runsDir = path.join(projectRoot, ".ai-runs"),
@@ -100,6 +102,9 @@ function createRunController({
 
     function emit(type, payload = {}) {
       if (!canWrite()) return null;
+      if (type === "run.committed") {
+        throw httpError(409, "Delivery commits must use commitDelivery", "COMMIT_DELIVERY_REQUIRED");
+      }
       return appendAndReduce(runId, type, payload);
     }
 
@@ -154,16 +159,27 @@ function createRunController({
     if (gate !== "plan" && gate !== "delivery") throw httpError(400, "gate must be 'plan' or 'delivery'", "INVALID_APPROVAL_GATE");
     if (!["approve", "edit", "reject"].includes(decision)) throw httpError(400, "Invalid approval decision", "INVALID_APPROVAL_DECISION");
 
+    const activePending = pendingApprovals.get(runId);
+    if (gate === "plan" && snapshot.pendingGate?.gate === "plan"
+      && (!activePending || activePending.gate !== "plan")) {
+      throw httpError(409, "The plan executor is no longer available; rerun to start a fresh execution", "PLAN_EXECUTOR_UNAVAILABLE");
+    }
+
+    const onDemandDeliveryApproval = gate === "delivery" && snapshot.status === "verified";
+    if (onDemandDeliveryApproval && decision !== "approve") {
+      throw httpError(409, "Only an explicit approval is available for a verified run", "APPROVAL_NOT_PENDING");
+    }
+
     const previousApproval = snapshot.approvals?.[gate];
     if (previousApproval && snapshot.pendingGate?.gate !== gate
       && (expectedPatchHash === undefined || previousApproval.patchHash === expectedPatchHash)) {
       return { run: snapshot, idempotent: true, status: "already_approved" };
     }
-    if (snapshot.pendingGate?.gate !== gate) {
+    if (snapshot.pendingGate?.gate !== gate && !onDemandDeliveryApproval) {
       throw httpError(409, "Approval is not pending for this gate", "APPROVAL_NOT_PENDING");
     }
 
-    const currentPatchHash = snapshot.patchSummary?.patchHash || snapshot.pendingGate.patchHash || null;
+    const currentPatchHash = snapshot.patchSummary?.patchHash || snapshot.pendingGate?.patchHash || null;
     const expectedHashRequired = gate === "delivery";
     if ((expectedPatchHash !== undefined || expectedHashRequired)
       && (!expectedPatchHash || expectedPatchHash !== currentPatchHash)) {
@@ -189,10 +205,19 @@ function createRunController({
         decision,
         editedPlan,
         reason,
-        patchHash: expectedPatchHash || snapshot.pendingGate.patchHash || null,
+        patchHash: expectedPatchHash || snapshot.pendingGate?.patchHash || null,
       });
     }
     return { run: runStore.get(runId), idempotent: false };
+  }
+
+  function commitDelivery(runId, deliveryPayload) {
+    const snapshot = runStore.get(runId);
+    if (!snapshot) throw httpError(404, "run not found", "RUN_NOT_FOUND");
+    if (!COMMIT_ELIGIBLE_STATUSES.includes(snapshot.status) || isTerminal(snapshot.status)) {
+      throw httpError(409, "Run is not eligible for delivery commit", "RUN_NOT_COMMIT_ELIGIBLE");
+    }
+    return appendAndReduce(runId, "run.committed", { delivery: deliveryPayload });
   }
 
   function cancelRun(runId, { reason = "Cancelled by user" } = {}) {
@@ -256,6 +281,7 @@ function createRunController({
   return {
     startRun,
     approveRun,
+    commitDelivery,
     cancelRun,
     rerun,
     isActive,

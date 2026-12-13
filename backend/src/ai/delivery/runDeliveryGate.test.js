@@ -20,12 +20,16 @@ function fixture() {
     git(cwd, "init", "-q");
     git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base");
   }
+  git(workspace, "branch", "-M", "ai-run/run-test");
+  const ownershipMarker = ".e2e-agent-owner-test-token.json";
+  fs.writeFileSync(path.join(workspace, ownershipMarker), JSON.stringify({ runId: "run-test", ownershipToken: "test-token" }));
+  fs.appendFileSync(path.join(workspace, ".git", "info", "exclude"), `${ownershipMarker}\n`);
   fs.writeFileSync(path.join(source, "source.txt"), "untouched\n");
   const baseCommit = git(workspace, "rev-parse", "HEAD");
   fs.writeFileSync(path.join(workspace, "change.txt"), "change\n");
   const run = {
     id: "run-test", requirement: "Add a safe change", status: "verified",
-    workspace: { workspacePath: workspace, baseCommit, branch: "ai/run-test", targetKind: "builtin_fixture" },
+    workspace: { workspacePath: workspace, baseCommit, branch: "ai-run/run-test", ownershipMarker, targetKind: "builtin_fixture" },
     baselineReceipt: { passed: true },
     latestVerificationReceipt: { passed: true, testsExecuted: 1, testsPassed: 1, patchHash: null, baseCommit },
     approvals: { delivery: { patchHash: null } },
@@ -66,13 +70,42 @@ describe("isolated run delivery gate", () => {
     expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "STALE_DELIVERY_APPROVAL", statusCode: 409 }));
   });
 
+  it("rejects a changed parent commit before publishing the candidate tree", () => {
+    f = fixture();
+    const hash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
+    f.run.latestVerificationReceipt.patchHash = hash;
+    f.run.approvals.delivery.patchHash = hash;
+    git(f.workspace, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "unexpected parent");
+
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy, runController: { commitDelivery() {} } }))
+      .toThrow(expect.objectContaining({ code: "WORKSPACE_HEAD_CHANGED", statusCode: 409 }));
+  });
+
+  it("blocks non-eligible runs and filters forbidden patch paths from previews", () => {
+    f = fixture();
+    const cancelled = { ...f.run, status: "cancelled" };
+    expect(previewRunDelivery({ run: cancelled, policy: f.policy })).toMatchObject({ canCommit: false, status: "delivery_blocked" });
+    expect(() => commitRunDelivery({ run: cancelled, policy: f.policy }))
+      .toThrow(expect.objectContaining({ code: "RUN_NOT_COMMIT_ELIGIBLE", statusCode: 409 }));
+
+    fs.mkdirSync(path.join(f.workspace, "private"));
+    fs.writeFileSync(path.join(f.workspace, "private", "hidden.txt"), "hidden-contents-must-not-leak\n");
+    const privatePolicy = createWorkspacePolicy({ workspaceRoot: f.workspace, forbiddenSegments: [".git", "node_modules", ".env", ".env.local", "key", "private"] });
+    const current = previewRunDelivery({ run: f.run, policy: privatePolicy });
+    expect(current.canCommit).toBe(false);
+    expect(current.changedFiles).not.toContain("private/hidden.txt");
+    expect(current.patchText).not.toContain("hidden-contents-must-not-leak");
+    expect(current.patchText).not.toContain("private/hidden.txt");
+    expect(current.checklist.changedFiles).not.toContain("private/hidden.txt");
+  });
+
   it("commits verified approved files only in the isolated workspace", () => {
     f = fixture();
     const hash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
     f.run.latestVerificationReceipt.patchHash = hash;
     f.run.approvals.delivery.patchHash = hash;
     const events = [];
-    const ctl = { eventStore: { append: (_id, type, payload) => events.push({ type, payload }) }, runStore: { replayFromEvents: () => ({ ...f.run, status: "committed" }) } };
+    const ctl = { commitDelivery: (_id, payload) => { events.push({ type: "run.committed", payload }); return { ...f.run, status: "committed" }; } };
     const result = commitRunDelivery({ run: f.run, runController: ctl, policy: f.policy });
     expect(result.task.status).toBe("committed");
     expect(result.delivery.commitHash).toMatch(/^[a-f0-9]{40}$/);

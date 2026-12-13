@@ -84,7 +84,7 @@ function createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, logDir
       }
     }
     const bounded = {};
-    for (const key of ["ok", "newHash", "errorCode", "message", "relativePath", "appliedEdits", "lineCount", "currentHash"]) {
+    for (const key of ["ok", "newHash", "errorCode", "message", "relativePath", "appliedEdits", "lineCount", "currentHash", "contentHash"]) {
       if (result && Object.prototype.hasOwnProperty.call(result, key)) {
         const value = result[key];
         bounded[key] = typeof value === "string" ? value.slice(0, 500) : value;
@@ -132,9 +132,26 @@ function createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, logDir
     return spillIfNeeded(result);
   }
 
+  async function executeToolCallAsync(name, args = {}, { signal } = {}) {
+    if (name !== "run_verification") return executeToolCall(name, args);
+    if (!allowed.has(name)) return executeToolCall(name, args);
+    const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+    const result = await verification.async(input, { signal });
+    if (signal?.aborted) throw cancelledError();
+    if (result && result.receiptId) latestVerificationReceipt = result;
+    return spillIfNeeded(result);
+  }
+
+  function cancelledError() {
+    const error = new Error("Verification was cancelled");
+    error.code = "RUN_CANCELLED";
+    return error;
+  }
+
   return {
     mode,
     executeToolCall,
+    executeToolCallAsync,
     getWorkspaceVersion: () => workspaceVersion,
     getLatestVerificationReceipt: () => latestVerificationReceipt,
     getToolSchemas: () => TOOL_SCHEMAS[mode],

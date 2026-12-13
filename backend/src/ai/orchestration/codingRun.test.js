@@ -2,9 +2,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createRunController } = require("../../runtime/runController");
-const { createWorkspaceManager } = require("../workspace");
+const { createWorkspaceManager, resolveTarget, createWorkspacePolicy } = require("../workspace");
+const { resolveVerificationProfiles } = require("../verification/verificationProfiles");
+const { computeWorkspacePatchState } = require("../tools/diffTool");
 const { createScriptedProvider } = require("../model");
-const { createCodingRunExecutor } = require("./codingRun");
+const { createCodingRunExecutor, buildPublicPatchView } = require("./codingRun");
+const { previewRunDelivery, commitRunDelivery } = require("../delivery/runDeliveryGate");
 
 const projectRoot = path.resolve(__dirname, "../../../../");
 const originalSearchLine = "if (filters.q) issues = issues.filter((issue) => issue.title.includes(String(filters.q)));";
@@ -145,6 +148,111 @@ describe("bounded coding-verify-repair executor", () => {
     expect(JSON.stringify(taskRequest.messages)).toContain("skillHintsAdvisory");
   });
 
+  it("keeps canonical verification receipts durable when tool observations are truncated and supports on-demand delivery approval", async () => {
+    const harness = createHarness(happyTurns(trimmedSearchLine), { maxOutputChars: 48 });
+    try {
+      const initial = harness.controller.startRun({
+        requirement: "Trim whitespace from title search queries",
+        requirePlanApproval: false,
+        requireDeliveryApproval: false,
+      });
+      await harness.controller.waitForIdle(initial.id);
+      const verified = harness.controller.getRun(initial.id);
+      expect(verified.status).toBe("verified");
+      expect(verified.latestVerificationReceipt).toMatchObject({ receiptId: expect.any(String), patchHash: verified.patchSummary.patchHash, passed: true });
+
+      const observationRequest = harness.provider.requests.find((request) => request.messages.some((message) => message.role === "tool" && message.tool_call_id === "happy-verification"));
+      expect(toolResult(observationRequest, "happy-verification")).toMatchObject({ outputTruncated: true });
+      const verificationEvent = harness.controller.eventStore.readEvents(initial.id).findLast((event) => event.type === "verification.completed");
+      expect(verificationEvent.payload.receipt).toMatchObject({
+        receiptId: verified.latestVerificationReceipt.receiptId,
+        patchHash: verified.patchSummary.patchHash,
+      });
+      expect(verificationEvent.payload.receipt.outputTruncated).toBe(false);
+
+      harness.controller.approveRun(initial.id, { gate: "delivery", decision: "approve", expectedPatchHash: verified.patchSummary.patchHash });
+      const approved = harness.controller.getRun(initial.id);
+      const policy = createWorkspacePolicy({ workspaceRoot: approved.workspace.workspacePath });
+      expect(previewRunDelivery({ run: approved, policy })).toMatchObject({ canCommit: true, status: "delivery_ready" });
+      const committed = commitRunDelivery({ run: approved, runController: harness.controller, policy });
+      expect(committed.task.status).toBe("committed");
+      expect(committed.delivery.commitHash).toMatch(/^[a-f0-9]{40}$/);
+    } finally {
+      // afterEach removes the harness workspace and run store.
+    }
+  });
+
+  it("cancels an active verification child without blocking the event loop", async () => {
+    const startedPath = path.join(os.tmpdir(), `verification-child-started-${process.pid}-${Date.now()}`);
+    const terminatedPath = path.join(os.tmpdir(), `verification-child-terminated-${process.pid}-${Date.now()}`);
+    const slowProfile = {
+      id: "full",
+      command: process.execPath,
+      args: ["-e", [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(startedPath)}, String(process.pid));`,
+        `process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(terminatedPath)}, 'terminated'); process.exit(0); });`,
+        "setInterval(() => {}, 1000);",
+      ].join(" ")],
+      timeoutMs: 30000,
+      maxOutputBytes: 1024,
+    };
+    const profiles = resolveVerificationProfiles("custom", [slowProfile]);
+    const harness = createHarness([], { profiles });
+    try {
+      const run = harness.controller.startRun({ requirement: "Cancel during baseline verification", requirePlanApproval: false });
+      await waitForFile(startedPath);
+      const childPid = Number(fs.readFileSync(startedPath, "utf8"));
+      harness.controller.cancelRun(run.id, { reason: "Stop slow verification" });
+      const heartbeat = await Promise.race([
+        new Promise((resolve) => setImmediate(() => resolve(true))),
+        new Promise((resolve) => setTimeout(() => resolve(false), 1000)),
+      ]);
+      await harness.controller.waitForIdle(run.id);
+
+      expect(heartbeat).toBe(true);
+      expect(harness.controller.getRun(run.id).status).toBe("cancelled");
+      expect(fs.readFileSync(terminatedPath, "utf8")).toBe("terminated");
+      expect(() => process.kill(childPid, 0)).toThrow();
+      expect(harness.controller.eventStore.readEvents(run.id).map((event) => event.type)).not.toContain("baseline.completed");
+      expect(harness.controller.eventStore.readEvents(run.id).map((event) => event.type)).not.toContain("verification.completed");
+    } finally {
+      fs.rmSync(startedPath, { force: true });
+      fs.rmSync(terminatedPath, { force: true });
+      // afterEach removes the harness workspace and run store.
+    }
+  });
+
+  it("filters forbidden files from public patch artifacts while retaining the internal patch hash", async () => {
+    const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "public-patch-filter-"));
+    temporaryRoots.add(temporaryRoot);
+    const manager = createWorkspaceManager({ projectRoot, workspacesRoot: path.join(temporaryRoot, "workspaces") });
+    const workspace = await manager.prepareWorkspace({
+      runId: "public-patch-filter",
+      target: resolveTarget({ projectRoot, env: {} }),
+    });
+    try {
+      fs.mkdirSync(path.join(workspace.workspacePath, "private"));
+      fs.writeFileSync(path.join(workspace.workspacePath, "private", "hidden.txt"), "private patch content\n");
+      fs.writeFileSync(path.join(workspace.workspacePath, "README.md"), "visible patch content\n");
+      const policy = createWorkspacePolicy({
+        workspaceRoot: workspace.workspacePath,
+        forbiddenSegments: [".git", "node_modules", ".env", ".env.local", "key", "private"],
+      });
+      const patchState = computeWorkspacePatchState({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit });
+      const view = buildPublicPatchView({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, policy, patchState });
+      expect(patchState.changedFiles).toContain("private/hidden.txt");
+      expect(view.changedFiles).not.toContain("private/hidden.txt");
+      expect(view.patchText).toContain("visible patch content");
+      expect(view.patchText).not.toContain("private patch content");
+      expect(view.patchText).not.toContain("private/hidden.txt");
+      expect(view.patchHash).toBe(patchState.patchHash);
+    } finally {
+      fs.rmSync(temporaryRoot, { recursive: true, force: true });
+      temporaryRoots.delete(temporaryRoot);
+    }
+  });
+
   it("pauses for plan approval, resumes after approval, and cancels another pending run", async () => {
     const approvedHarness = createHarness(happyTurns(trimmedSearchLine));
     const approvalRun = approvedHarness.controller.startRun({
@@ -185,7 +293,9 @@ function createHarness(turns, options = {}) {
     config,
     workspaceManager,
     modelClient: provider,
+    profiles: options.profiles,
     budgets: options.budgets,
+    maxToolOutputChars: options.maxOutputChars,
   });
   const controller = createRunController({
     projectRoot: temporaryRoot,
@@ -270,4 +380,13 @@ async function waitForStatus(controller, runId, status) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error(`Run did not reach ${status}`);
+}
+
+async function waitForFile(filePath) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`File was not created: ${filePath}`);
 }

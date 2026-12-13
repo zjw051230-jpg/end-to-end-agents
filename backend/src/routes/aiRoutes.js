@@ -121,10 +121,15 @@ function createAiRouter({ config, taskStore, runController } = {}) {
           && taskMode !== TASK_MODES.ALGORITHM_COMPETITION
           && executionMode !== "legacy");
       if (autonomous) {
+        const explicitTargetPath = Object.prototype.hasOwnProperty.call(req.body || {}, "targetPath")
+          ? targetPath
+          : config.targetRepoExplicit === true
+            ? config.targetRepoPath || config.conduitRepoPath
+            : undefined;
         const run = durableRuns.startRun({
           requirement,
           taskMode: taskMode || "software_delivery",
-          targetPath: targetPath || config.targetRepoPath || config.conduitRepoPath,
+          ...(explicitTargetPath !== undefined ? { targetPath: explicitTargetPath } : {}),
           requirePlanApproval: requirePlanApproval !== false,
           requireDeliveryApproval: requireDeliveryApproval !== false,
           metadata: { ...(metadata || {}), applyChanges, runTests },
@@ -205,7 +210,7 @@ function createAiRouter({ config, taskStore, runController } = {}) {
     for (const event of eventStore.readEvents(run.id, { afterSeq })) sendEvent(event);
     isReplaying = false;
     buffered.sort((left, right) => left.seq - right.seq).forEach(sendEvent);
-    if (!closed && TERMINAL_STATUSES.includes(run.status)) closeStream();
+    if (!closed && TERMINAL_STATUSES.includes(durableRuns.getRun(req.params.taskId)?.status)) closeStream();
     return undefined;
   });
 
@@ -441,6 +446,7 @@ function isTerminalEvent(type) {
     "run.stalled",
     "run.cancelled",
     "run.interrupted",
+    "approval.rejected",
   ].includes(type);
 }
 

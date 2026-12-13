@@ -87,6 +87,9 @@ async function runBoundedAgentLoop({
       budget.recordToolCall();
       const workspaceVersion = toolRuntime.getWorkspaceVersion?.() ?? 0;
       const parsed = parseArguments(call?.function?.arguments);
+      const previousReceiptId = name === "run_verification"
+        ? toolRuntime.getLatestVerificationReceipt?.()?.receiptId
+        : null;
       let result = parsed.ok
         ? null
         : { ok: false, errorCode: "INVALID_TOOL_ARGUMENTS", message: parsed.message };
@@ -120,18 +123,27 @@ async function runBoundedAgentLoop({
         result = { ok: false, errorCode: "PROFILE_NOT_ALLOWED", message: "The requested verification profile is not enabled for this run" };
       } else if (result === null) {
         try {
-          result = await toolRuntime.executeToolCall(name, parsed.args);
+          result = toolRuntime.executeToolCallAsync
+            ? await toolRuntime.executeToolCallAsync(name, parsed.args, { signal })
+            : await toolRuntime.executeToolCall(name, parsed.args);
         } catch (error) {
+          if (signal?.aborted || error?.code === "RUN_CANCELLED") return cancelledResult(turns);
           result = { ok: false, errorCode: error?.code || "TOOL_EXECUTION_FAILED", message: error?.message || "Tool execution failed" };
         }
       }
+      if (signal?.aborted) return cancelledResult(turns);
 
       let receipt = null;
       let repairBudgetFailure = null;
       if (name === "run_verification") {
-        receipt = result?.receipt || (result?.receiptId ? result : null);
-        emit("verification.completed", { profileId: receipt?.profileId || parsed.args?.profileId || null, receipt: receipt || result });
-        if (receipt) await onVerification(receipt);
+        const latestReceipt = toolRuntime.getLatestVerificationReceipt?.();
+        if (latestReceipt?.receiptId && latestReceipt.receiptId !== previousReceiptId
+          && latestReceipt.profileId === parsed.args?.profileId) {
+          receipt = latestReceipt;
+          emit("verification.completed", { profileId: receipt.profileId, receipt });
+          if (!signal?.aborted) await onVerification(receipt);
+        }
+        if (signal?.aborted) return cancelledResult(turns);
         if (receipt && !receipt.passed) {
           result = { ...result, failureSummary: summarizeVerificationFailure(receipt) };
           budget.recordRepairRound();

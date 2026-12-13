@@ -31,7 +31,7 @@ function reduceRunEvents(events = []) {
     const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
     run = reduceEvent(run, event, payload);
   }
-  return run;
+  return run ? { ...run, lastSeq: events.length ? events[events.length - 1].seq : 0 } : run;
 }
 
 function reduceEvent(current, event, payload) {

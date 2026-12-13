@@ -1,8 +1,11 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { resolveTarget, createWorkspaceManager } = require("../workspace");
-const { createToolRuntime, computeWorkspacePatchState } = require("../tools");
-const { resolveVerificationProfiles, runVerification, evaluatePreCompletionChecklist } = require("../verification");
+const { createToolRuntime, computeWorkspacePatchState, getGitDiff } = require("../tools");
+const { assertPathInWorkspace } = require("../workspace/workspacePolicy");
+const { resolveVerificationProfiles } = require("../verification");
+const { runVerificationAsync } = require("../verification/verifier");
+const { evaluatePreCompletionChecklist } = require("../verification/preCompletionChecklist");
 const { createModelClient, stripThinkTags } = require("../model");
 const { buildCompactRepoMap } = require("../context/repoMap");
 const { buildTaskSpec, buildExecutionPolicy } = require("./executionPolicy");
@@ -18,6 +21,7 @@ function createCodingRunExecutor({
   budgets = {},
   targetResolver = resolveTarget,
   nowImpl,
+  maxToolOutputChars = 12000,
 } = {}) {
   const manager = workspaceManager || createWorkspaceManager({ projectRoot: config.projectRoot });
   const client = modelClient || createModelClient({ config });
@@ -50,17 +54,20 @@ function createCodingRunExecutor({
           targetKind: target.kind,
           workspacePath: workspaceRoot,
           baseCommit: workspace.baseCommit,
+          branch: workspace.branch,
+          ownershipMarker: workspace.ownershipMarker,
         },
       });
 
-      const baselineReceipt = runVerification({
+      const baselineReceipt = await runVerificationAsync({
         workspaceRoot,
         baseCommit: workspace.baseCommit,
         profileId: "full",
         profiles: profileSet,
+        signal,
       });
-      emit("baseline.completed", { receipt: baselineReceipt });
       if (signal?.aborted) return { status: "cancelled" };
+      emit("baseline.completed", { receipt: baselineReceipt });
 
       const taskSpec = buildTaskSpec({
         requirement: request.requirement,
@@ -124,6 +131,7 @@ function createCodingRunExecutor({
         baseCommit: workspace.baseCommit,
         policy,
         profiles: profileSet,
+        maxOutputChars: maxToolOutputChars,
         mode: "coding",
       });
       const codingMessages = [{
@@ -150,7 +158,7 @@ function createCodingRunExecutor({
         patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
         emit("patch.updated", {
           patchHash: patchState.patchHash,
-          changedFiles: patchState.changedFiles,
+          changedFiles: visibleChangedFiles(workspaceRoot, patchState.changedFiles, policy),
           additions: patchState.additions,
           deletions: patchState.deletions,
         });
@@ -175,11 +183,12 @@ function createCodingRunExecutor({
 
       patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
       const verificationReceipt = codingRuntime.getLatestVerificationReceipt();
-      writeArtifact("patch.diff", patchState.patchText);
+      const publicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState });
+      writeArtifact("patch.diff", publicPatch.patchText);
       writeArtifact("verification.json", {
         baselineReceipt,
         verificationReceipt,
-        checklist: result.checklist || null,
+        checklist: sanitizeChecklist(result.checklist, workspaceRoot, policy),
         budget: budget.snapshot(),
       });
 
@@ -189,11 +198,11 @@ function createCodingRunExecutor({
           verificationReceipt: result.receipt || verificationReceipt,
           patchSummary: {
             patchHash: patchState.patchHash,
-            changedFiles: patchState.changedFiles,
-            additions: patchState.additions,
-            deletions: patchState.deletions,
+            changedFiles: publicPatch.changedFiles,
+            additions: publicPatch.additions,
+            deletions: publicPatch.deletions,
           },
-          checklist: result.checklist,
+          checklist: sanitizeChecklist(result.checklist, workspaceRoot, policy),
           summary,
         });
         if (request.requireDeliveryApproval === true && typeof waitForApproval === "function") {
@@ -205,13 +214,13 @@ function createCodingRunExecutor({
       if (result.status === "stalled") {
         emit("run.stalled", {
           error: { code: "AGENT_LOOP_STALLED", reason: result.reason, detail: result.detail },
-          evidence: { patchHash: patchState.patchHash, changedFiles: patchState.changedFiles, budget: budget.snapshot() },
+          evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
         });
         return { ...result, patchState };
       }
       return failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The bounded coding loop did not verify successfully", {
         ...result,
-        evidence: { patchHash: patchState.patchHash, changedFiles: patchState.changedFiles, budget: budget.snapshot() },
+        evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
       });
     } catch (error) {
       if (signal?.aborted || error?.code === "RUN_CANCELLED") return { status: "cancelled" };
@@ -265,4 +274,36 @@ function protectOwnershipMarker(workspaceRoot, ownershipMarker) {
   fs.appendFileSync(excludePath, `${existing && !existing.endsWith("\n") ? "\n" : ""}${ownershipMarker}\n`, "utf8");
 }
 
-module.exports = { createCodingRunExecutor, parseAgentPlan };
+function visibleChangedFiles(workspaceRoot, changedFiles, policy) {
+  return changedFiles.filter((relativePath) => {
+    try {
+      assertPathInWorkspace({ workspaceRoot, relativePath, mode: "read", policy });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function buildPublicPatchView({ workspaceRoot, baseCommit, policy, patchState } = {}) {
+  const diff = getGitDiff({ workspaceRoot, baseCommit, policy, maxLines: Number.MAX_SAFE_INTEGER });
+  const counts = { additions: 0, deletions: 0 };
+  for (const line of diff.patchText.split("\n")) {
+    if (line.startsWith("+") && !line.startsWith("+++")) counts.additions += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) counts.deletions += 1;
+  }
+  return {
+    patchHash: patchState?.patchHash || null,
+    patchText: diff.patchText,
+    changedFiles: visibleChangedFiles(workspaceRoot, patchState?.changedFiles || [], policy),
+    additions: counts.additions,
+    deletions: counts.deletions,
+  };
+}
+
+function sanitizeChecklist(checklist, workspaceRoot, policy) {
+  if (!checklist || typeof checklist !== "object") return checklist || null;
+  return { ...checklist, changedFiles: visibleChangedFiles(workspaceRoot, checklist.changedFiles || [], policy) };
+}
+
+module.exports = { createCodingRunExecutor, parseAgentPlan, buildPublicPatchView };

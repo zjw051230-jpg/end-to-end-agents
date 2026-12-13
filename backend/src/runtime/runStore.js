@@ -75,9 +75,12 @@ function createRunStore({
   function recoverInterruptedRuns() {
     const recovered = [];
     for (const run of list()) {
-      if (!IN_FLIGHT_STATUSES.has(run.status)) continue;
+      const awaitingPlanApproval = run.status === "awaiting_plan_approval";
+      if (!awaitingPlanApproval && !IN_FLIGHT_STATUSES.has(run.status)) continue;
       eventStore.append(run.id, "run.interrupted", {
-        reason: "Service restarted while run was in progress",
+        reason: awaitingPlanApproval
+          ? "Service restarted while awaiting plan approval; use rerun to start a fresh execution"
+          : "Service restarted while run was in progress",
       });
       recovered.push(replayFromEvents(run.id));
     }

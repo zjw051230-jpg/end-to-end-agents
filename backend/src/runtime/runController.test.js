@@ -7,6 +7,8 @@ const { createEventStore } = require("./eventStore");
 const { createRunStore } = require("./runStore");
 const { createRunController } = require("./runController");
 const { createAiRouter } = require("../routes/aiRoutes");
+const { resolveTarget } = require("../ai/workspace/targetResolver");
+const { resolveVerificationProfiles } = require("../ai/verification/verificationProfiles");
 
 function deferred() {
   let resolve;
@@ -118,6 +120,17 @@ function cleanup(harness) {
   fs.rmSync(harness.projectRoot, { recursive: true, force: true });
 }
 
+function waitForEvent(eventStore, runId, type) {
+  if (eventStore.readEvents(runId).some((event) => event.type === type)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = eventStore.subscribe(runId, (event) => {
+      if (event.type !== type) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 describe("durable run runtime", () => {
   test("accepts an autonomous task immediately and keeps task reads responsive", async () => {
     const entered = deferred();
@@ -136,6 +149,7 @@ describe("durable run runtime", () => {
 
       expect(response.statusCode).toBe(202);
       expect(response.body.run).toMatchObject({ status: "queued", requirement: "Add a durable run" });
+      expect(response.body.run.lastSeq).toBe(1);
       expect(response.body.eventsUrl).toBe("/api/ai/tasks/" + response.body.run.id + "/events");
       const context = await entered.promise;
       const fetched = invokeRoute(harness.router, "GET", "/tasks/" + context.runId);
@@ -146,9 +160,42 @@ describe("durable run runtime", () => {
       release.resolve();
       await harness.runController.waitForIdle(context.runId);
       expect(harness.runController.getRun(context.runId).status).toBe("verified");
+      expect(harness.runController.getRun(context.runId).lastSeq).toBe(harness.eventStore.readEvents(context.runId).at(-1).seq);
     } finally {
       release.resolve();
       cleanup(harness);
+    }
+  });
+
+  test("autonomous submissions without targetPath resolve to Patchboard and its full profile", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "autonomous-default-target-"));
+    let startRequest;
+    const config = {
+      projectRoot: path.resolve(__dirname, "../../../"),
+      conduitRepoPath: path.join(tempRoot, "../conduit-realworld-example-app"),
+      targetRepoPath: path.join(tempRoot, "../conduit-realworld-example-app"),
+      targetRepoExplicit: false,
+      agentMode: "autonomous",
+    };
+    const router = createAiRouter({
+      config,
+      taskStore: new TaskStore(tempRoot),
+      runController: {
+        startRun(request) {
+          startRequest = request;
+          return { id: "run-default-patchboard", status: "queued" };
+        },
+      },
+    });
+    try {
+      const { response } = invokeRoute(router, "POST", "/tasks", { body: { requirement: "Use the default target" } });
+      expect(response.statusCode).toBe(202);
+      expect(startRequest).not.toHaveProperty("targetPath");
+      const target = resolveTarget({ config, projectRoot: config.projectRoot, explicitTargetPath: startRequest.targetPath, env: {} });
+      expect(target).toMatchObject({ kind: "builtin_fixture", targetId: "patchboard", displayName: "Patchboard" });
+      expect(resolveVerificationProfiles(target.targetId).find((profile) => profile.id === "full")).toMatchObject({ id: "full", runner: "node-test-harness" });
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
@@ -244,7 +291,7 @@ describe("durable run runtime", () => {
         context.emit("patch.updated", { patchHash: "patch-v2", changedFiles: ["src/app.js"], additions: 5, deletions: 1 });
         changedPatch.resolve(context.getSnapshot());
         await allowCommit.promise;
-        context.emit("run.committed", { delivery: { commit: "abc123" } });
+        harness.runController.commitDelivery(context.runId, { commit: "abc123" });
       },
     });
     try {
@@ -280,6 +327,56 @@ describe("durable run runtime", () => {
       unsubscribe();
     } finally {
       allowCommit.resolve();
+      cleanup(harness);
+    }
+  });
+
+  test("an approved delivery run cannot be committed after cancellation", async () => {
+    const requested = deferred();
+    const released = deferred();
+    const harness = createHarness({
+      executeRun: async (context) => {
+        await context.waitForApproval("delivery", { patchHash: "patch-v1", summary: "Review delivery" });
+        requested.resolve();
+        await released.promise;
+      },
+    });
+    try {
+      const run = harness.runController.startRun({ requirement: "Cancel an approved run" });
+      await waitForEvent(harness.eventStore, run.id, "approval.requested");
+      harness.runController.approveRun(run.id, { gate: "delivery", expectedPatchHash: "patch-v1" });
+      await requested.promise;
+      expect(harness.runController.getRun(run.id).status).toBe("verified");
+      harness.runController.cancelRun(run.id, { reason: "Cancel after approval" });
+      expect(() => harness.runController.commitDelivery(run.id, { commitHash: "abc" }))
+        .toThrow(expect.objectContaining({ code: "RUN_NOT_COMMIT_ELIGIBLE", statusCode: 409 }));
+    } finally {
+      released.resolve();
+      cleanup(harness);
+    }
+  });
+
+  test("live SSE closes and unsubscribes when approval.rejected is published", async () => {
+    const requested = deferred();
+    const harness = createHarness({
+      executeRun: async (context) => {
+        await context.waitForApproval("plan", { summary: "Review this plan" });
+        requested.resolve();
+      },
+    });
+    try {
+      const run = harness.runController.startRun({ requirement: "Reject a plan" });
+      await waitForEvent(harness.eventStore, run.id, "approval.requested");
+      const stream = invokeRoute(harness.router, "GET", `/tasks/${run.id}/events`);
+      harness.runController.approveRun(run.id, { gate: "plan", decision: "reject", reason: "Do not proceed" });
+      await requested.promise;
+      await harness.runController.waitForIdle(run.id);
+      expect(stream.response.writableEnded).toBe(true);
+      expect(stream.response.chunks.join("")).toContain("event: approval.rejected");
+      const chunkCount = stream.response.chunks.length;
+      harness.eventStore.append(run.id, "after.rejection", { ignored: true });
+      expect(stream.response.chunks).toHaveLength(chunkCount);
+    } finally {
       cleanup(harness);
     }
   });
@@ -322,7 +419,7 @@ describe("durable run runtime", () => {
     }
   });
 
-  test("restart recovery preserves verified and approval runs, interrupts in-flight runs, and replays identically", () => {
+  test("restart recovery interrupts orphaned plan approval and rerun starts a fresh execution", async () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "durable-run-recovery-"));
     const runsDir = path.join(projectRoot, ".ai-runs");
     const eventStore = createEventStore({ runsDir });
@@ -345,16 +442,37 @@ describe("durable run runtime", () => {
       runsDir,
       eventStore,
       runStore: recoveredStore,
-      executeRun: async () => {},
+      executeRun: async (context) => context.emit("run.verified", { verificationReceipt: { status: "passed" } }),
     });
     try {
       controller.recoverInterruptedRuns();
       expect(controller.getRun("verified-run").status).toBe("verified");
-      expect(controller.getRun("approval-run").status).toBe("awaiting_plan_approval");
+      expect(controller.getRun("approval-run")).toMatchObject({
+        status: "interrupted",
+        error: { message: "Service restarted while awaiting plan approval; use rerun to start a fresh execution" },
+      });
+      expect(controller.getRun("approval-run").lastSeq).toBe(eventStore.readEvents("approval-run").at(-1).seq);
       expect(controller.getRun("active-run")).toMatchObject({
         status: "interrupted",
         error: { message: "Service restarted while run was in progress" },
       });
+      expect(() => controller.approveRun("approval-run", { gate: "plan" }))
+        .toThrow(expect.objectContaining({ code: "APPROVAL_NOT_PENDING" }));
+      const orphanApprovalController = createRunController({
+        projectRoot,
+        runsDir,
+        eventStore,
+        runStore: recoveredStore,
+        executeRun: async () => {},
+      });
+      eventStore.append("orphan-live", "run.created", { requirement: "Orphaned live plan" });
+      eventStore.append("orphan-live", "approval.requested", { gate: "plan" });
+      recoveredStore.replayFromEvents("orphan-live");
+      expect(() => orphanApprovalController.approveRun("orphan-live", { gate: "plan" }))
+        .toThrow(expect.objectContaining({ code: "PLAN_EXECUTOR_UNAVAILABLE", statusCode: 409 }));
+      const rerun = controller.rerun("approval-run");
+      await controller.waitForIdle(rerun.id);
+      expect(controller.getRun(rerun.id)).toMatchObject({ status: "verified", parentRunId: "approval-run" });
       expect(controller.runStore.replayFromEvents("active-run")).toEqual(controller.getRun("active-run"));
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });
