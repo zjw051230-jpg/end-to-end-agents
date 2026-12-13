@@ -10,6 +10,7 @@
     "start": "node backend/src/server.js",
     "build": "vite build --config frontend/vite.config.mjs",
     "smoke:full-flow": "node scripts/smokeFullFlow.js",
+    "smoke:agent": "node scripts/smokeAgent.js",
     "test": "vitest run",
     "test:watch": "vitest"
   },

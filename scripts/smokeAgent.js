@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+const crypto = require("node:crypto");
+const os = require("node:os");
+const path = require("node:path");
+const { runCodingEvalSuite } = require("../backend/src/ai/evaluation/coding");
+
+const PROJECT_ROOT = path.resolve(__dirname, "..");
+const ALL_TASKS = ["T01", "T03", "T04"];
+
+async function main(argv = process.argv.slice(2)) {
+  const options = parseArguments(argv);
+  const config = options.mode === "live"
+    ? require("../backend/src/config").getConfig()
+    : { projectRoot: PROJECT_ROOT };
+  const outFile = options.out
+    ? path.resolve(options.out)
+    : path.join(os.tmpdir(), `coding-eval-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`);
+
+  const report = await runCodingEvalSuite({
+    projectRoot: PROJECT_ROOT,
+    config,
+    taskIds: options.tasks,
+    mode: options.mode,
+    outFile,
+  });
+
+  const passedCount = report.metrics.passedCount;
+  const taskCount = report.metrics.taskCount;
+  process.stdout.write(`Coding agent evaluation (${report.mode})\n`);
+  for (const result of report.results) {
+    process.stdout.write(`  ${result.passed ? "PASS" : "FAIL"} ${result.id} — ${result.title}\n`);
+    if (!result.passed && result.hiddenAcceptance?.failureReason) {
+      process.stdout.write(`    hidden acceptance: ${result.hiddenAcceptance.failureReason}\n`);
+    }
+    if (!result.passed && result.publicRegression?.failureReason) {
+      process.stdout.write(`    public regression: ${result.publicRegression.failureReason}\n`);
+    }
+  }
+  process.stdout.write(`Result: ${passedCount}/${taskCount} tasks passed\n`);
+  process.stdout.write(`JSON report: ${outFile}\n`);
+  return taskCount > 0 && passedCount === taskCount ? 0 : 1;
+}
+
+function parseArguments(argv) {
+  const options = { mode: "scripted", tasks: ["T01"], out: null };
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "--mode") {
+      options.mode = requiredValue(argv, ++index, argument);
+      if (options.mode !== "scripted" && options.mode !== "live") throw new Error("--mode must be scripted or live");
+    } else if (argument === "--tasks") {
+      const value = requiredValue(argv, ++index, argument);
+      options.tasks = parseTaskList(value);
+    } else if (argument === "--all") {
+      options.tasks = [...ALL_TASKS];
+    } else if (argument === "--out") {
+      options.out = requiredValue(argv, ++index, argument);
+    } else {
+      throw new Error(`Unknown option: ${argument}`);
+    }
+  }
+  const unknown = options.tasks.filter((id) => !ALL_TASKS.includes(id));
+  if (unknown.length) throw new Error(`Unknown task id: ${unknown.join(", ")}`);
+  return options;
+}
+
+function parseTaskList(value) {
+  const tasks = value.split(",").map((task) => task.trim()).filter(Boolean);
+  if (!tasks.length) throw new Error("--tasks requires at least one task id");
+  if (new Set(tasks).size !== tasks.length) throw new Error("--tasks cannot contain duplicate task ids");
+  return tasks;
+}
+
+function requiredValue(argv, index, option) {
+  const value = argv[index];
+  if (!value || value.startsWith("--")) throw new Error(`${option} requires a value`);
+  return value;
+}
+
+main().then((code) => {
+  process.exitCode = code;
+}).catch((error) => {
+  process.stderr.write(`Coding agent evaluation failed: ${String(error?.message || "Unable to complete the evaluation").slice(0, 500)}\n`);
+  process.exitCode = 1;
+});
