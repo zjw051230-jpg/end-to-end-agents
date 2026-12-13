@@ -9,6 +9,54 @@ export function fetchConfig() {
   return readData(axios.get("/api/ai/config"));
 }
 
+export function fetchTasks() {
+  try {
+    return Promise.resolve(axios.get("/api/ai/tasks")).then((response) => response?.data || { tasks: [] });
+  } catch {
+    return Promise.resolve({ tasks: [] });
+  }
+}
+
+export function submitAutonomousRun({
+  requirement,
+  requirePlanApproval,
+  requireDeliveryApproval,
+  targetPath,
+} = {}) {
+  return readData(axios.post("/api/ai/tasks", {
+    requirement,
+    executionMode: "autonomous",
+    requirePlanApproval,
+    requireDeliveryApproval,
+    ...(targetPath ? { targetPath } : {}),
+  }));
+}
+
+export function fetchRunEvents(runId, afterSeq) {
+  const suffix = afterSeq ? `&afterSeq=${afterSeq}` : "";
+  return readData(axios.get(`/api/ai/tasks/${runId}/events?format=json${suffix}`));
+}
+
+export function fetchArtifactContent(runId, artifactName) {
+  return readData(axios.get(`/api/ai/tasks/${runId}/artifacts/${encodeURIComponent(artifactName)}`));
+}
+
+export function approveRunGate(runId, payload) {
+  return readData(axios.post(`/api/ai/tasks/${runId}/approve`, payload));
+}
+
+export function cancelRun(runId, reason) {
+  return readData(axios.post(`/api/ai/tasks/${runId}/cancel`, { reason }));
+}
+
+export function rerunTask(runId, payload) {
+  return readData(axios.post(`/api/ai/tasks/${runId}/rerun`, payload));
+}
+
+export function getRunEventsUrl(runId) {
+  return `/api/ai/tasks/${runId}/events`;
+}
+
 export function submitTask(payload) {
   return readData(axios.post("/api/ai/tasks", payload));
 }

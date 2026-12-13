@@ -5,6 +5,7 @@ import { AgentMessageFeed } from "./components/mission/AgentMessageFeed";
 import { AgentTeamView } from "./components/mission/AgentTeamView";
 import { MissionStatusBar } from "./components/mission/MissionStatusBar";
 import { RunTimeline } from "./components/mission/RunTimeline";
+import { CodingRunWorkbench } from "./components/codingRun/CodingRunWorkbench";
 import {
   deliveryCommit,
   deliveryPreview,
@@ -41,8 +42,22 @@ function createEmptyRemoteApproval() {
   };
 }
 
+function getTargetLabel(config) {
+  const target = config?.targetRepoPath || config?.repoPath;
+  if (!target) return "Target not configured";
+  return String(target).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Target repository";
+}
+
+function getModelLabel(config) {
+  const model = config?.llm?.model || config?.model;
+  if (model) return model;
+  if (config?.llm?.modelConfigured || config?.ark?.modelConfigured) return "Model configured";
+  return "Model not configured";
+}
+
 function App() {
   const [config, setConfig] = useState(null);
+  const [workspaceView, setWorkspaceView] = useState(null);
   const [requirement, setRequirement] = useState(defaultRequirement);
   const [taskMode, setTaskMode] = useState(TASK_MODES.SOFTWARE_DELIVERY);
   const [currentProductPageId, setCurrentProductPageId] = useState(getDefaultSoftwareDeliveryPage().id);
@@ -59,7 +74,7 @@ function App() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    fetchConfig().then((data) => setConfig(data));
+    fetchConfig().then((data) => setConfig(data)).catch(() => setConfig(null));
   }, []);
 
   async function submitTask(event) {
@@ -252,100 +267,133 @@ function App() {
 
   const activeDelivery = delivery || task?.delivery || null;
   const isSoftwareDelivery = getTaskMode(task, taskMode) === TASK_MODES.SOFTWARE_DELIVERY;
+  const activeWorkspaceView = workspaceView || (config?.agentMode === "autonomous" ? "autonomous" : "legacy");
 
   return (
-    <main className="mission-shell">
-      <section className="mission-hero">
-        <div className="hero-copy">
-          <p className="eyebrow">PM → Agent Team → Conduit Sandbox</p>
-          <h1>Agent Mission Control</h1>
-          <p>
-            面向 PM 需求的 AI 交付工作台：从澄清、DSL、RAG、模块定位、方案、写入、测试，到本地提交与 PR Preview，全链路可观察。
-          </p>
+    <div className="app-frame">
+      <header className="app-topbar">
+        <div className="app-brand" aria-label="End-to-End Agents">
+          <span className="brand-mark" aria-hidden="true">E</span>
+          <strong>End-to-End Agents</strong>
         </div>
-        <MissionStatusBar
-          applyChanges={applyChanges}
-          delivery={activeDelivery}
-          runTests={runTests}
-          selectedTaskMode={taskMode}
-          task={task}
-        />
-      </section>
+        <div className="topbar-context" aria-label="Current target and model">
+          <span className="context-badge" title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config)}</span>
+          <span className="context-model">{getModelLabel(config)}</span>
+        </div>
+        <nav className="workspace-switcher" role="group" aria-label="Workspace view">
+          <button
+            type="button"
+            aria-pressed={activeWorkspaceView === "autonomous"}
+            className={activeWorkspaceView === "autonomous" ? "workspace-switch active" : "workspace-switch"}
+            onClick={() => setWorkspaceView("autonomous")}
+          >
+            Autonomous Agent
+          </button>
+          <button
+            type="button"
+            aria-pressed={activeWorkspaceView === "legacy"}
+            className={activeWorkspaceView === "legacy" ? "workspace-switch active" : "workspace-switch"}
+            onClick={() => setWorkspaceView("legacy")}
+          >
+            Legacy Workbench
+          </button>
+        </nav>
+      </header>
 
-      {error && <p className="mission-alert">{error}</p>}
-
-      <section className="mission-grid">
-        <AgentTeamView
-          applyChanges={applyChanges}
-          config={config}
-          runTests={runTests}
-          selectedTaskMode={taskMode}
-          task={task}
-        />
-
-        <section className="mission-center">
-          <MissionComposer
-            applyChanges={applyChanges}
-            loading={loading}
-            onApplyChangesChange={setApplyChanges}
-            onRequirementChange={setRequirement}
-            onRunModeChange={setRunMode}
-            onRunTestsChange={setRunTests}
-            onSubmit={submitTask}
-            onTaskModeChange={setTaskMode}
-            requirement={requirement}
-            runTests={runTests}
-            taskMode={taskMode}
-          />
-          <RunTimeline
-            currentProductPageId={currentProductPageId}
-            delivery={activeDelivery}
-            onProductPageChange={setCurrentProductPageId}
-            selectedTaskMode={taskMode}
-            task={task}
-          />
-          {isSoftwareDelivery && (
-            <SoftwareDeliveryPageRenderer
-              actions={{}}
-              artifacts={task?.artifacts || []}
-              currentProductPageId={currentProductPageId}
-              error={error}
-              loading={loading || replayLoading || deliveryLoading}
-              onNavigate={setCurrentProductPageId}
-              task={task}
-            />
-          )}
-          <AgentMessageFeed task={task} />
-        </section>
-
-        <section className="mission-right">
-          <ArtifactPanel config={config} delivery={activeDelivery} task={task} />
-          {task && (
-            <DeliveryPanel
+      {activeWorkspaceView === "autonomous" ? (
+        <CodingRunWorkbench config={config} />
+      ) : (
+        <main className="mission-shell">
+          <section className="mission-hero">
+            <div className="legacy-page-title">
+              <p className="section-label">Legacy workflow</p>
+              <h1>Agent Mission Control</h1>
+            </div>
+            <MissionStatusBar
+              applyChanges={applyChanges}
               delivery={activeDelivery}
-              deliveryLoading={deliveryLoading}
-              onDeliveryCommit={createLocalCommit}
-              onDeliveryPreview={loadDeliveryPreview}
-              onFetchArtifacts={fetchArtifacts}
-              onFetchStages={fetchStages}
-              onFetchTask={fetchTask}
-              onRemoteApprovalChange={setRemoteApproval}
-              onRemoteConfirm={confirmRemotePr}
-              onRemotePreview={loadRemotePreview}
-              onReplay={replayTask}
-              onRunAllStages={runAllStages}
-              onRunNextStage={runNextStage}
-              onRunStage={runStage}
-              remoteApproval={remoteApproval}
-              replayLoading={replayLoading}
+              runTests={runTests}
+              selectedTaskMode={taskMode}
               task={task}
-              workflowLoading={workflowLoading}
-              workflowMessage={workflowMessage}
             />
-          )}
-        </section>
-      </section>
-    </main>
+          </section>
+
+          {error && <p className="mission-alert">{error}</p>}
+
+          <section className="mission-grid">
+            <AgentTeamView
+              applyChanges={applyChanges}
+              config={config}
+              runTests={runTests}
+              selectedTaskMode={taskMode}
+              task={task}
+            />
+
+            <section className="mission-center">
+              <MissionComposer
+                applyChanges={applyChanges}
+                loading={loading}
+                onApplyChangesChange={setApplyChanges}
+                onRequirementChange={setRequirement}
+                onRunModeChange={setRunMode}
+                onRunTestsChange={setRunTests}
+                onSubmit={submitTask}
+                onTaskModeChange={setTaskMode}
+                requirement={requirement}
+                runTests={runTests}
+                taskMode={taskMode}
+              />
+              <RunTimeline
+                currentProductPageId={currentProductPageId}
+                delivery={activeDelivery}
+                onProductPageChange={setCurrentProductPageId}
+                selectedTaskMode={taskMode}
+                task={task}
+              />
+              {isSoftwareDelivery && (
+                <SoftwareDeliveryPageRenderer
+                  actions={{}}
+                  artifacts={task?.artifacts || []}
+                  currentProductPageId={currentProductPageId}
+                  error={error}
+                  loading={loading || replayLoading || deliveryLoading}
+                  onNavigate={setCurrentProductPageId}
+                  task={task}
+                />
+              )}
+              <AgentMessageFeed task={task} />
+            </section>
+
+            <section className="mission-right">
+              <ArtifactPanel config={config} delivery={activeDelivery} task={task} />
+              {task && (
+                <DeliveryPanel
+                  delivery={activeDelivery}
+                  deliveryLoading={deliveryLoading}
+                  onDeliveryCommit={createLocalCommit}
+                  onDeliveryPreview={loadDeliveryPreview}
+                  onFetchArtifacts={fetchArtifacts}
+                  onFetchStages={fetchStages}
+                  onFetchTask={fetchTask}
+                  onRemoteApprovalChange={setRemoteApproval}
+                  onRemoteConfirm={confirmRemotePr}
+                  onRemotePreview={loadRemotePreview}
+                  onReplay={replayTask}
+                  onRunAllStages={runAllStages}
+                  onRunNextStage={runNextStage}
+                  onRunStage={runStage}
+                  remoteApproval={remoteApproval}
+                  replayLoading={replayLoading}
+                  task={task}
+                  workflowLoading={workflowLoading}
+                  workflowMessage={workflowMessage}
+                />
+              )}
+            </section>
+          </section>
+        </main>
+      )}
+    </div>
   );
 }
 
