@@ -15,6 +15,9 @@ import {
   submitAutonomousRun,
 } from "../../lib/apiClient";
 import { CodingRunWorkbench } from "./CodingRunWorkbench";
+import { UnifiedDiffView } from "./UnifiedDiffView";
+import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
+import { EvalDashboardPanel } from "./EvalDashboardPanel";
 
 vi.mock("../../lib/apiClient", () => ({
   approveRunGate: vi.fn(),
@@ -489,15 +492,126 @@ describe("CodingRunWorkbench", () => {
     expect(fetchEvalReports).toHaveBeenCalled();
     expect(screen.getAllByText("eval-ablation-live.json")).toHaveLength(2);
     expect(screen.getByText("mode: live")).toBeTruthy();
-    expect(screen.getByText("single-shot")).toBeTruthy();
-    expect(screen.getByText("search-edit")).toBeTruthy();
-    expect(screen.getByText("full-repair")).toBeTruthy();
+    expect(screen.getAllByText("single-shot").length).toBeGreaterThan(1);
+    expect(screen.getAllByText("search-edit").length).toBeGreaterThan(1);
+    expect(screen.getAllByText("full-repair").length).toBeGreaterThan(1);
     const matrix = screen.getByRole("region", { name: "Patchboard task matrix" });
     taskIds.forEach((id) => expect(within(matrix).getByText(id)).toBeTruthy());
     expect(within(matrix).getAllByText("PASS")).toHaveLength(3);
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Evaluation report" }), { target: { value: "1" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Evaluation report" }), { target: { value: "eval-suite-scripted.json" } });
     expect(await screen.findByText("mode: scripted")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Suite summary" })).toBeTruthy();
+  });
+
+  test("F11 keeps source lines beginning with double plus and minus in split diffs and counts", () => {
+    const patch = [
+      "diff --git a/src/counter.js b/src/counter.js",
+      "--- a/src/counter.js",
+      "+++ b/src/counter.js",
+      "@@ -10,2 +10,2 @@",
+      "-old value;",
+      "+new value;",
+      "---legacy;",
+      "+++counter;",
+    ].join("\n");
+    const { container } = render(<UnifiedDiffView patchText={patch} changedFiles={["src/counter.js"]} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+
+    const fileFilter = screen.getByRole("button", { name: /src\/counter\.js/ });
+    expect(within(fileFilter).getByText("+2")).toBeTruthy();
+    expect(within(fileFilter).getByText("−2")).toBeTruthy();
+    expect(screen.getByText("--legacy;")).toBeTruthy();
+    expect(screen.getByText("++counter;")).toBeTruthy();
+    const rows = [...container.querySelectorAll(".diff-split-row")];
+    const sourceLineRow = rows.find((row) => row.textContent.includes("--legacy;") && row.textContent.includes("++counter;"));
+    expect(sourceLineRow).toBeTruthy();
+    expect(within(sourceLineRow).getAllByText("11")).toHaveLength(2);
+  });
+
+  test("F12 orders same-millisecond tool and model spans by durable sequence", () => {
+    const timestamp = "2026-12-14T10:00:00.123Z";
+    const { container } = render(<TraceWaterfallPanel run={{
+      spans: [{ kind: "model", label: "Later model turn", seq: 4, timestamp, latencyMs: 5 }],
+      timeline: [{ kind: "tool", summary: "Earlier tool call", seq: 3, startedAt: timestamp, durationMs: 2 }],
+    }} />);
+
+    const labels = [...container.querySelectorAll(".trace-span-row .trace-span-description strong")].map((node) => node.textContent);
+    expect(labels).toEqual(["Earlier tool call", "Later model turn"]);
+  });
+
+  test("F13 aggregates every trial and supports ablation reports without full-repair", async () => {
+    fetchEvalTasks.mockResolvedValue({ tasks: [{ id: "T01", title: "Trial aggregation" }] });
+    fetchEvalReports.mockResolvedValue({ reports: [{
+      runner: "ablationRunner",
+      fileName: "eval-search-only.json",
+      arms: ["search-edit"],
+      byArm: { "search-edit": { results: [
+        { taskId: "T01", passed: true, publicRegression: { passed: true }, hiddenAcceptance: { passed: true } },
+        { taskId: "T01", passed: false, publicRegression: { passed: false }, hiddenAcceptance: { passed: false } },
+      ] } },
+    }] });
+    render(<EvalDashboardPanel />);
+
+    const matrix = await screen.findByRole("region", { name: "Patchboard task matrix" });
+    expect(screen.getByRole("combobox", { name: "Ablation arm" }).value).toBe("search-edit");
+    expect(within(matrix).getByText("FAIL (1/2)")).toBeTruthy();
+    expect(within(matrix).queryByText("PASS")).toBeNull();
+    expect(within(matrix).queryByText("Not run")).toBeNull();
+  });
+
+  test("F13 switches the task matrix between available ablation arms", async () => {
+    fetchEvalTasks.mockResolvedValue({ tasks: [{ id: "T02", title: "Arm selector" }] });
+    fetchEvalReports.mockResolvedValue({ reports: [{
+      runner: "ablationRunner",
+      fileName: "eval-arms.json",
+      comparison: [{ arm: "full-repair" }, { arm: "search-edit" }],
+      byArm: {
+        "full-repair": { results: [{ taskId: "T02", passed: false }] },
+        "search-edit": { results: [{ taskId: "T02", passed: true }] },
+      },
+    }] });
+    render(<EvalDashboardPanel />);
+
+    const matrix = await screen.findByRole("region", { name: "Patchboard task matrix" });
+    const armSelector = screen.getByRole("combobox", { name: "Ablation arm" });
+    expect(armSelector.value).toBe("full-repair");
+    expect(within(matrix).getByText("FAIL")).toBeTruthy();
+    fireEvent.change(armSelector, { target: { value: "search-edit" } });
+    expect(within(matrix).getByText("PASS")).toBeTruthy();
+    expect(within(matrix).queryByText("FAIL")).toBeNull();
+  });
+
+  test("F14 preserves a report selected during refresh and falls back when it disappears", async () => {
+    fetchEvalTasks.mockResolvedValue({ tasks: [{ id: "T01" }] });
+    let resolveRefresh;
+    const pending = new Promise((resolve) => { resolveRefresh = resolve; });
+    fetchEvalReports
+      .mockResolvedValueOnce({ reports: [
+        { fileName: "latest-a.json", results: [] },
+        { fileName: "chosen-b.json", results: [] },
+      ] })
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce({ reports: [
+        { fileName: "latest-c.json", results: [] },
+        { fileName: "other-d.json", results: [] },
+      ] });
+    render(<EvalDashboardPanel />);
+
+    const selector = await screen.findByRole("combobox", { name: "Evaluation report" });
+    fireEvent.change(selector, { target: { value: "chosen-b.json" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(fetchEvalReports).toHaveBeenCalledTimes(2));
+    fireEvent.change(selector, { target: { value: "latest-a.json" } });
+    fireEvent.change(selector, { target: { value: "chosen-b.json" } });
+    await act(async () => { resolveRefresh({ reports: [
+      { fileName: "latest-a.json", results: [] },
+      { fileName: "chosen-b.json", results: [] },
+    ] }); });
+    await waitFor(() => expect(selector.value).toBe("chosen-b.json"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(fetchEvalReports).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(selector.value).toBe("latest-c.json"));
   });
 });

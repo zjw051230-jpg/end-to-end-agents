@@ -3,32 +3,77 @@ import React, { useMemo, useState } from "react";
 function parsePatchSections(patchText) {
   const sections = [];
   let current = null;
+  let inHunk = false;
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   String(patchText || "").split("\n").forEach((line) => {
     const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
     if (header) {
       current = { path: header[2], lines: [] };
       sections.push(current);
+      inHunk = false;
       return;
     }
     if (!current && line) {
       current = { path: "Patch", lines: [] };
       sections.push(current);
     }
-    if (current) current.lines.push(line);
+    if (current) {
+      current.lines.push(line);
+      if (line.startsWith("@@")) {
+        const hunk = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+        oldRemaining = hunk ? Number(hunk[2] ?? 1) : 0;
+        newRemaining = hunk ? Number(hunk[4] ?? 1) : 0;
+        inHunk = true;
+      } else if (!inHunk && (/^---\s/.test(line) || /^\+\+\+\s/.test(line))) {
+        // File headers are metadata only outside a hunk.
+      } else if (inHunk) {
+        const marker = line[0];
+        if (marker === " ") { oldRemaining -= 1; newRemaining -= 1; }
+        else if (marker === "-") oldRemaining -= 1;
+        else if (marker === "+") newRemaining -= 1;
+        // A new hunk begins at its header. Counts are retained for accurate
+        // line classification and malformed trailing text cannot start a hunk.
+        if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
+      } else if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+        inHunk = false;
+      }
+    }
   });
 
   return sections.map((section) => {
-    const additions = section.lines.filter((line) => line.startsWith("+") && !line.startsWith("+++" )).length;
-    const deletions = section.lines.filter((line) => line.startsWith("-") && !line.startsWith("---" )).length;
+    let inHunk = false;
+    let oldRemaining = 0;
+    let newRemaining = 0;
+    let additions = 0;
+    let deletions = 0;
+    section.lines.forEach((line) => {
+      if (line.startsWith("@@")) {
+        const hunk = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+        oldRemaining = hunk ? Number(hunk[2] ?? 1) : 0;
+        newRemaining = hunk ? Number(hunk[4] ?? 1) : 0;
+        inHunk = true;
+      } else if (inHunk) {
+        const marker = line[0];
+        if (marker === "+") { additions += 1; newRemaining -= 1; }
+        else if (marker === "-") { deletions += 1; oldRemaining -= 1; }
+        else if (marker === " ") { oldRemaining -= 1; newRemaining -= 1; }
+        else if (marker !== "\\") inHunk = false;
+        if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
+      } else if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+        inHunk = false;
+      }
+    });
     return { ...section, additions, deletions };
   });
 }
 
 function lineClass(line) {
   if (line.startsWith("@@")) return "diff-line diff-line--hunk";
-  if (line.startsWith("+") && !line.startsWith("+++")) return "diff-line diff-line--addition";
-  if (line.startsWith("-") && !line.startsWith("---")) return "diff-line diff-line--deletion";
+  if (line.startsWith("+++ ") || line.startsWith("--- ")) return "diff-line diff-line--meta";
+  if (line.startsWith("+")) return "diff-line diff-line--addition";
+  if (line.startsWith("-")) return "diff-line diff-line--deletion";
   if (line.startsWith("\\")) return "diff-line diff-line--meta";
   return "diff-line";
 }
@@ -44,6 +89,9 @@ function parseSplitRows(lines) {
   let newLine = 1;
   let removed = [];
   let added = [];
+  let inHunk = false;
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   const flushChanges = () => {
     const count = Math.max(removed.length, added.length);
@@ -62,17 +110,29 @@ function parseSplitRows(lines) {
     if (line.startsWith("@@")) {
       flushChanges();
       ({ old: oldLine, next: newLine } = hunkStart(line));
+      const hunk = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+      oldRemaining = hunk ? Number(hunk[2] ?? 1) : 0;
+      newRemaining = hunk ? Number(hunk[4] ?? 1) : 0;
+      inHunk = true;
       rows.push({ type: "hunk", text: line });
       return;
     }
-    if (line.startsWith("-") && !line.startsWith("---")) {
-      removed.push({ line: oldLine, text: line.slice(1) });
-      oldLine += 1;
+    if (!inHunk) {
+      if (line) rows.push({ type: "meta", text: line });
       return;
     }
-    if (line.startsWith("+") && !line.startsWith("+++")) {
+    if (line.startsWith("-")) {
+      removed.push({ line: oldLine, text: line.slice(1) });
+      oldLine += 1;
+      oldRemaining -= 1;
+      if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
+      return;
+    }
+    if (line.startsWith("+")) {
       added.push({ line: newLine, text: line.slice(1) });
       newLine += 1;
+      newRemaining -= 1;
+      if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
       return;
     }
 
@@ -85,9 +145,12 @@ function parseSplitRows(lines) {
       });
       oldLine += 1;
       newLine += 1;
+      oldRemaining -= 1;
+      newRemaining -= 1;
     } else if (line) {
       rows.push({ type: "meta", text: line });
     }
+    if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
   });
   flushChanges();
   return rows;

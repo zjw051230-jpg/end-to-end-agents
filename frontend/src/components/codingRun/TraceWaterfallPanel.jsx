@@ -32,6 +32,7 @@ function spanRecords(run) {
       phase: phaseName(span.phase),
       seq: Number.isFinite(Number(span.seq)) ? Number(span.seq) : null,
       timestamp: span.timestamp,
+      startOffsetMs: Number.isFinite(Number(span.startOffsetMs)) ? Number(span.startOffsetMs) : timestampValue(span.timestamp),
       durationMs: number(span.latencyMs ?? span.durationMs),
       label: span.label || span.name || "Model turn",
       sourceIndex: index,
@@ -42,14 +43,16 @@ function spanRecords(run) {
       phase: phaseName(entry.phase),
       seq: Number.isFinite(Number(entry.seq ?? entry.startedSeq)) ? Number(entry.seq ?? entry.startedSeq) : null,
       timestamp: entry.startedAt || entry.timestamp,
+      startOffsetMs: Number.isFinite(Number(entry.startOffsetMs)) ? Number(entry.startOffsetMs) : timestampValue(entry.startedAt || entry.timestamp),
       durationMs: number(entry.durationMs),
       label: entry.summary || entry.tool || entry.label || "Tool call",
       sourceIndex: models.length + index,
     })),
   ].sort((left, right) => {
-    if (left.seq !== null && right.seq !== null && left.seq !== right.seq) return left.seq - right.seq;
-    const timeDifference = timestampValue(left.timestamp) - timestampValue(right.timestamp);
-    return timeDifference || left.sourceIndex - right.sourceIndex;
+    const offsetDifference = left.startOffsetMs - right.startOffsetMs;
+    if (offsetDifference) return offsetDifference;
+    if (left.seq !== null && right.seq !== null) return left.seq - right.seq;
+    return left.sourceIndex - right.sourceIndex;
   });
 }
 

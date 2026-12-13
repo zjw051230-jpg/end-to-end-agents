@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchEvalReports, fetchEvalTasks } from "../../lib/apiClient";
 
 const numberFormat = new Intl.NumberFormat();
@@ -22,6 +22,11 @@ function reportFilename(report, index) {
   return stamp ? `eval-report-${stamp}.json` : `eval-report-${index + 1}.json`;
 }
 
+function reportIdentity(report, index) {
+  const direct = report?.fileName || report?.filename || report?.outFile || report?.path || report?.id;
+  return direct ? String(direct) : reportFilename(report, index);
+}
+
 function reportMode(report) {
   return report?.mode === "live" || report?.mode === "scripted" ? report.mode : "unavailable";
 }
@@ -43,31 +48,90 @@ function ratioValue(value) {
   return value?.ratio;
 }
 
-function resultRows(report) {
-  if (Array.isArray(report?.results)) return report.results;
-  if (report?.runner === "ablationRunner") {
-    const armResults = report?.byArm?.["full-repair"]?.results;
-    if (Array.isArray(armResults)) return armResults;
-  }
-  return [];
+function availableArms(report) {
+  const arms = [];
+  const add = (value) => {
+    const arm = typeof value === "string" ? value : value?.arm || value?.id || value?.name;
+    if (arm && !arms.includes(String(arm))) arms.push(String(arm));
+  };
+  (Array.isArray(report?.arms) ? report.arms : []).forEach(add);
+  Object.keys(report?.byArm || {}).forEach(add);
+  (Array.isArray(report?.comparison) ? report.comparison : []).forEach(add);
+  (Array.isArray(report?.matrix) ? report.matrix : []).forEach((row) => Object.keys(row?.arms || {}).forEach(add));
+  return arms;
 }
 
-function resultForTask(report, taskId, resultMap) {
-  const direct = resultMap.get(taskId);
-  if (direct) return direct;
+function resultRows(report, arm) {
+  if (report?.runner === "ablationRunner" && arm) {
+    const armResults = report?.byArm?.[arm]?.results;
+    if (Array.isArray(armResults)) return armResults;
+    return (Array.isArray(report?.results) ? report.results : []).filter((result) => (result.arm || result.variant || result.strategy) === arm);
+  }
+  return Array.isArray(report?.results) ? report.results : [];
+}
+
+function cellResults(cell) {
+  if (!cell) return [];
+  if (Array.isArray(cell)) return cell.flatMap(cellResults);
+  if (Array.isArray(cell.trials)) return cell.trials.flatMap(cellResults);
+  if (Array.isArray(cell.results)) return cell.results.flatMap(cellResults);
+  if (Array.isArray(cell.trialResults)) return cell.trialResults.flatMap(cellResults);
+  return [cell];
+}
+
+function resultForTask(report, taskId, resultMap, arm) {
+  const direct = resultMap.get(taskId) || [];
   const matrixRow = Array.isArray(report?.matrix)
     ? report.matrix.find((row) => (row.taskId || row.id) === taskId)
     : null;
-  const fullRepair = matrixRow?.arms?.["full-repair"];
-  return fullRepair ? fullRepair : null;
+  const cell = matrixRow?.arms?.[arm];
+  const matrixResults = cellResults(cell);
+  if (matrixResults.length > 1) return matrixResults;
+  if (direct.length) return direct;
+  return matrixResults;
 }
 
 function outcomeStatus(result) {
-  if (!result) return "Not run";
+  if (!result || (Array.isArray(result) && !result.length)) return "Not run";
+  if (Array.isArray(result)) {
+    const passed = result.filter((item) => outcomeStatus(item) === "PASS").length;
+    if (passed === result.length) return "PASS";
+    if (passed > 0) return `FAIL (${passed}/${result.length})`;
+    return "FAIL";
+  }
+  if (result._trialCount && result._passCount > 0 && result._passCount < result._trialCount) {
+    return `FAIL (${result._passCount}/${result._trialCount})`;
+  }
   const publicPassed = result.publicRegression?.passed ?? result.publicVerification?.passed ?? result.regressionPassed;
   const accepted = result.accepted ?? result.hiddenAcceptance?.passed;
   if (result.passed === true || (result.verified === true && accepted === true && publicPassed === true)) return "PASS";
   return "FAIL";
+}
+
+function aggregateResults(results) {
+  if (!results?.length) return null;
+  if (results.length === 1) return results[0];
+  const booleans = (getValue) => {
+    const values = results.map(getValue).filter((value) => typeof value === "boolean");
+    if (!values.length) return undefined;
+    return values.every(Boolean);
+  };
+  const passedCount = results.filter((item) => outcomeStatus(item) === "PASS").length;
+  const first = results[0];
+  const publicPassed = booleans((item) => item.publicRegression?.passed ?? item.publicVerification?.passed ?? item.regressionPassed);
+  const hiddenPassed = booleans((item) => item.hiddenAcceptance?.passed ?? item.accepted);
+  return {
+    ...first,
+    passed: passedCount === results.length,
+    publicRegression: typeof publicPassed === "boolean" ? { passed: publicPassed } : first.publicRegression,
+    hiddenAcceptance: typeof hiddenPassed === "boolean" ? { passed: hiddenPassed } : first.hiddenAcceptance,
+    turns: results.reduce((total, item) => total + numeric(resultCount(item, "turns", "turns")), 0),
+    toolCalls: results.reduce((total, item) => total + numeric(resultCount(item, "toolCalls", "toolCalls")), 0),
+    totalTokens: results.reduce((total, item) => total + numeric(item?.usage?.totalTokens ?? item?.totalTokens), 0),
+    durationMs: results.reduce((total, item) => total + numeric(item?.durationMs), 0),
+    _passCount: passedCount,
+    _trialCount: results.length,
+  };
 }
 
 function resultCount(result, key, fallbackKey) {
@@ -143,7 +207,9 @@ function SuiteSummary({ report }) {
 function EvalDashboardPanel() {
   const [tasks, setTasks] = useState([]);
   const [reports, setReports] = useState([]);
-  const [selectedReportIndex, setSelectedReportIndex] = useState(0);
+  const [selectedReportId, setSelectedReportId] = useState("");
+  const selectedReportIdRef = useRef("");
+  const [selectedArm, setSelectedArm] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
 
@@ -170,7 +236,11 @@ function EvalDashboardPanel() {
             ? [value.latest]
             : [];
       setReports(nextReports);
-      setSelectedReportIndex(0);
+      const chosenId = selectedReportIdRef.current;
+      const selectedStillExists = nextReports.some((report, index) => reportIdentity(report, index) === chosenId);
+      const nextId = selectedStillExists ? chosenId : reportIdentity(nextReports[0], 0) || "";
+      selectedReportIdRef.current = nextId;
+      setSelectedReportId(nextId);
     } else {
       setReports([]);
     }
@@ -182,14 +252,16 @@ function EvalDashboardPanel() {
 
   useEffect(() => { loadData(); }, [loadData]);
 
-  const selectedReport = reports[selectedReportIndex] || reports[0] || null;
-  const selectedIndex = reports[selectedReportIndex] ? selectedReportIndex : 0;
-  const reportResults = useMemo(() => resultRows(selectedReport), [selectedReport]);
+  const selectedIndex = Math.max(0, reports.findIndex((report, index) => reportIdentity(report, index) === selectedReportId));
+  const selectedReport = reports[selectedIndex] || reports[0] || null;
+  const arms = useMemo(() => availableArms(selectedReport), [selectedReport]);
+  const activeArm = arms.includes(selectedArm) ? selectedArm : (arms.includes("full-repair") ? "full-repair" : arms[0] || "");
+  const reportResults = useMemo(() => resultRows(selectedReport, activeArm), [selectedReport, activeArm]);
   const resultMap = useMemo(() => {
     const map = new Map();
     reportResults.forEach((result) => {
       const id = result?.taskId || result?.id;
-      if (id && !map.has(id)) map.set(id, result);
+      if (id) map.set(id, [...(map.get(id) || []), result]);
     });
     return map;
   }, [reportResults]);
@@ -206,12 +278,16 @@ function EvalDashboardPanel() {
           <select
             id="eval-report-selector"
             aria-label="Evaluation report"
-            value={selectedIndex}
+            value={selectedReportId}
             disabled={reports.length === 0}
-            onChange={(event) => setSelectedReportIndex(Number(event.target.value))}
+            onChange={(event) => {
+              selectedReportIdRef.current = event.target.value;
+              setSelectedReportId(event.target.value);
+              setSelectedArm("");
+            }}
           >
             {reports.length ? reports.map((report, index) => (
-              <option key={`${reportFilename(report, index)}-${index}`} value={index}>
+              <option key={`${reportIdentity(report, index)}-${index}`} value={reportIdentity(report, index)}>
                 {reportFilename(report, index)}
               </option>
             )) : <option value={0}>No saved reports</option>}
@@ -224,6 +300,15 @@ function EvalDashboardPanel() {
 
       {loadError && <p className="eval-load-error" role="status">{loadError}</p>}
       <ReportIdentity report={selectedReport} index={selectedIndex} />
+
+      {arms.length > 0 && (
+        <div className="eval-arm-selector">
+          <label htmlFor="eval-arm-selector">Ablation arm</label>
+          <select id="eval-arm-selector" aria-label="Ablation arm" value={activeArm} onChange={(event) => setSelectedArm(event.target.value)}>
+            {arms.map((arm) => <option key={arm} value={arm}>{arm}</option>)}
+          </select>
+        </div>
+      )}
 
       {selectedReport?.runner === "ablationRunner" && Array.isArray(selectedReport.comparison) && (
         <AblationComparison comparison={selectedReport.comparison} />
@@ -245,7 +330,8 @@ function EvalDashboardPanel() {
               </tr></thead>
               <tbody>
                 {tasks.map((task) => {
-                  const result = resultForTask(selectedReport, task.id, resultMap);
+                  const trials = resultForTask(selectedReport, task.id, resultMap, activeArm);
+                  const result = aggregateResults(trials);
                   const status = outcomeStatus(result);
                   const publicRegression = result?.publicRegression?.passed ?? result?.publicVerification?.passed ?? result?.regressionPassed;
                   const hiddenAcceptance = result?.hiddenAcceptance?.passed ?? result?.accepted;
