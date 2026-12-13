@@ -19,7 +19,7 @@ function createOpenAICompatibleProvider({
   model,
   baseUrl,
   fetchImpl = globalThis.fetch,
-  defaultTimeoutMs = 60000,
+  defaultTimeoutMs = 120000,
   maxRetries = 2,
   sleepImpl,
   providerName = "openai-compatible",
