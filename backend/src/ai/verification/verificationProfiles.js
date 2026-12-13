@@ -1,8 +1,8 @@
 const DEFAULT_PATCHBOARD_PROFILES = Object.freeze([
-  { id: "unit", description: "Run Patchboard domain and service tests", command: process.execPath, args: ["--test", "tests/domain", "tests/services"], timeoutMs: 30000, maxOutputBytes: 65536, shell: false },
-  { id: "api", description: "Run Patchboard API tests", command: process.execPath, args: ["--test", "tests/api"], timeoutMs: 30000, maxOutputBytes: 65536, shell: false },
-  { id: "ui", description: "Run Patchboard UI tests", command: process.execPath, args: ["--test", "tests/ui"], timeoutMs: 30000, maxOutputBytes: 65536, shell: false },
-  { id: "full", description: "Run the complete Patchboard test suite", command: process.execPath, args: ["--test", "tests"], timeoutMs: 60000, maxOutputBytes: 65536, shell: false },
+  { id: "unit", description: "Run Patchboard domain and service tests", runner: "node-test-harness", command: process.execPath, args: ["tests/domain", "tests/services"], timeoutMs: 30000, maxOutputBytes: 65536, shell: false },
+  { id: "api", description: "Run Patchboard API tests", runner: "node-test-harness", command: process.execPath, args: ["tests/api"], timeoutMs: 30000, maxOutputBytes: 65536, shell: false },
+  { id: "ui", description: "Run Patchboard UI tests", runner: "node-test-harness", command: process.execPath, args: ["tests/ui"], timeoutMs: 30000, maxOutputBytes: 65536, shell: false },
+  { id: "full", description: "Run the complete Patchboard test suite", runner: "node-test-harness", command: process.execPath, args: ["tests"], timeoutMs: 60000, maxOutputBytes: 65536, shell: false },
 ]);
 
 function normalizeCustomProfiles(customProfiles) {

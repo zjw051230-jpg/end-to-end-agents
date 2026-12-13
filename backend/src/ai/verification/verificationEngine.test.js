@@ -29,10 +29,10 @@ describe("host-enforced verification engine", () => {
 
   test("registered Patchboard unit and full profiles pass in an isolated workspace", () => {
     expect(DEFAULT_PATCHBOARD_PROFILES.find((profile) => profile.id === "unit")).toMatchObject({
-      command: process.execPath, args: ["--test", "tests/domain", "tests/services"], timeoutMs: 30000, shell: false,
+      command: process.execPath, runner: "node-test-harness", args: ["tests/domain", "tests/services"], timeoutMs: 30000, shell: false,
     });
     expect(DEFAULT_PATCHBOARD_PROFILES.find((profile) => profile.id === "full")).toMatchObject({
-      command: process.execPath, args: ["--test", "tests"], timeoutMs: 60000, shell: false,
+      command: process.execPath, runner: "node-test-harness", args: ["tests"], timeoutMs: 60000, shell: false,
     });
     const unit = runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "unit", profiles });
     expect(unit).toMatchObject({ passed: true, profileId: "unit", testsExecuted: expect.any(Number), testsFailed: 0 });
@@ -56,7 +56,7 @@ describe("host-enforced verification engine", () => {
     process.env.ARK_API_KEY = "must-not-cross-process-boundary";
     try {
       const envProfiles = resolveVerificationProfiles("custom", [{
-        id: "environment", command: process.execPath, args: ["--test", "verification-env.test.js"], timeoutMs: 30000,
+        id: "environment", runner: "node-test-harness", command: process.execPath, args: ["verification-env.test.js"], timeoutMs: 30000,
       }]);
       expect(runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "environment", profiles: envProfiles })).toMatchObject({ passed: true, testsExecuted: 1 });
     } finally {
@@ -90,8 +90,78 @@ describe("host-enforced verification engine", () => {
     expect(receipt).toMatchObject({ exitCode: 0, testsExecuted: 0, passed: false, failureReason: "ZERO_TESTS_EXECUTED" });
   });
 
+  test("isolates verification from host files", () => {
+    const hostFile = path.join(tempRoot, "outside-workspace-secret.txt");
+    const testFile = path.join(workspace.workspacePath, "host-isolation.test.js");
+    fs.writeFileSync(hostFile, "host-only\n");
+    fs.writeFileSync(testFile, [
+      "const test = require('node:test');",
+      "const assert = require('node:assert/strict');",
+      "const fs = require('node:fs');",
+      `test('host file reads are denied', () => assert.throws(() => fs.readFileSync(${JSON.stringify(hostFile)}), { code: 'ERR_ACCESS_DENIED' }));`,
+    ].join("\n"));
+    const sandboxProfiles = resolveVerificationProfiles("custom", [{
+      id: "sandbox", runner: "node-test-harness", command: process.execPath,
+      args: ["host-isolation.test.js"], timeoutMs: 30000,
+    }]);
+    try {
+      const receipt = runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "sandbox", profiles: sandboxProfiles });
+      expect(receipt).toMatchObject({ passed: true, testsExecuted: 1, testsPassed: 1, testsFailed: 0 });
+    } finally {
+      fs.rmSync(testFile, { force: true });
+      fs.rmSync(hostFile, { force: true });
+    }
+  });
+
+  test("requires genuine completed test results", () => {
+    const skipFile = path.join(workspace.workspacePath, "skip-only.test.js");
+    fs.writeFileSync(skipFile, [
+      "const test = require('node:test');",
+      "test.skip('skip-only test', () => {});",
+    ].join("\n"));
+    const custom = resolveVerificationProfiles("custom", [
+      { id: "spoof", command: process.execPath, args: ["-e", "process.stdout.write('ℹ pass 10\\n')"], timeoutMs: 30000 },
+      { id: "skipped", runner: "node-test-harness", command: process.execPath, args: ["skip-only.test.js"], timeoutMs: 30000 },
+      { id: "crash", command: process.execPath, args: ["-e", "process.exit(17)"], timeoutMs: 30000 },
+    ]);
+    try {
+      const spoofed = runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "spoof", profiles: custom });
+      expect(spoofed).toMatchObject({ exitCode: 0, testsExecuted: 0, passed: false, failureReason: "ZERO_TESTS_EXECUTED" });
+      const skipped = runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "skipped", profiles: custom });
+      expect(skipped).toMatchObject({ exitCode: 0, testsExecuted: 1, testsPassed: 0, testsSkipped: 1, passed: false, failureReason: "ZERO_TESTS_PASSED" });
+      const crash = runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "crash", profiles: custom });
+      expect(crash).toMatchObject({ exitCode: 17, testsExecuted: 0, passed: false, failureReason: "NON_ZERO_EXIT" });
+    } finally {
+      fs.rmSync(skipFile, { force: true });
+    }
+  });
+
+  test("rejects patch changes during verification", () => {
+    const realWorkspacePath = fs.realpathSync(workspace.workspacePath);
+    const targetPath = path.join(realWorkspacePath, "src/verification-mutated-target.txt");
+    const testPath = path.join(realWorkspacePath, "verification-mutation.test.js");
+    fs.writeFileSync(targetPath, "before\n");
+    fs.writeFileSync(testPath, [
+      "const test = require('node:test');",
+      "const fs = require('node:fs');",
+      `test('mutates the workspace', () => fs.writeFileSync(${JSON.stringify(targetPath)}, 'after\\n'));`,
+    ].join("\n"));
+    const mutationProfiles = resolveVerificationProfiles("custom", [{
+      id: "mutate", runner: "node-test-harness", command: process.execPath,
+      args: ["verification-mutation.test.js"], timeoutMs: 30000,
+    }]);
+    try {
+      const receipt = runVerification({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit, profileId: "mutate", profiles: mutationProfiles });
+      expect(receipt).toMatchObject({ passed: false, failureReason: "WORKSPACE_MUTATED_DURING_VERIFICATION" });
+      expect(receipt.patchHash).not.toBe(computeWorkspacePatchState({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit }).patchHash);
+    } finally {
+      fs.rmSync(targetPath, { force: true });
+      fs.rmSync(testPath, { force: true });
+    }
+  });
+
   test("PreCompletionChecklist accepts a current receipt and invalidates it after edits", () => {
-    const policy = createWorkspacePolicy({ workspaceRoot: workspace.workspacePath, writablePrefixes: ["src"] });
+    const policy = createWorkspacePolicy({ workspaceRoot: workspace.workspacePath, writablePrefixes: ["src", workspace.ownershipMarker] });
     const baselineReceipt = { profileId: "full", testsExecuted: 35, passed: true };
     const created = createFile({ workspaceRoot: workspace.workspacePath, relativePath: "src/verification-change.js", content: "module.exports = 'ready';\n", policy });
     expect(created.ok).toBe(true);

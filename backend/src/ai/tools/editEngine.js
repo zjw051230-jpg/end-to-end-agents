@@ -106,14 +106,14 @@ function editFile({ workspaceRoot, relativePath, expectedHash, edits, policy } =
     return failed("STALE_FILE", "The file changed since it was read; fetch its current hash before editing", { currentHash: previousHash });
   }
 
-  let updatedContent = originalContent;
+  const resolvedEdits = [];
   for (let editIndex = 0; editIndex < edits.length; editIndex += 1) {
     const edit = edits[editIndex];
     if (!edit || typeof edit.target !== "string" || edit.target.length === 0
       || typeof edit.replacement !== "string") {
       return failed("INVALID_EDITS", "Each edit requires a non-empty target and a string replacement", { editIndex });
     }
-    const result = findMatches(updatedContent, edit.target, edit);
+    const result = findMatches(originalContent, edit.target, edit);
     if (result.invalid) return failed("INVALID_EDITS", "Edit line bounds must be positive 1-based lines with startLine no greater than endLine", { editIndex });
     if (result.matches.length === 0) {
       return failed("NO_MATCH", `Edit ${editIndex} did not match any text`, { editIndex });
@@ -126,9 +126,29 @@ function editFile({ workspaceRoot, relativePath, expectedHash, edits, policy } =
       });
     }
     const match = result.matches[0];
-    updatedContent = updatedContent.slice(0, match.index)
+    resolvedEdits.push({
+      start: match.index,
+      end: match.index + edit.target.length,
+      replacement: edit.replacement,
+      editIndex,
+    });
+  }
+
+  const ascendingEdits = [...resolvedEdits].sort((left, right) => left.start - right.start || left.end - right.end);
+  for (let index = 1; index < ascendingEdits.length; index += 1) {
+    if (ascendingEdits[index].start < ascendingEdits[index - 1].end) {
+      return failed("OVERLAPPING_EDITS", "Edit targets overlap in the original file snapshot", {
+        editIndex: ascendingEdits[index].editIndex,
+        overlappingEditIndex: ascendingEdits[index - 1].editIndex,
+      });
+    }
+  }
+
+  let updatedContent = originalContent;
+  for (const edit of [...resolvedEdits].sort((left, right) => right.start - left.start || right.end - left.end)) {
+    updatedContent = updatedContent.slice(0, edit.start)
       + edit.replacement
-      + updatedContent.slice(match.index + edit.target.length);
+      + updatedContent.slice(edit.end);
   }
 
   try {

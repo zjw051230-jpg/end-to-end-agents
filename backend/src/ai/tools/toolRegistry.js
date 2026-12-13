@@ -69,14 +69,34 @@ function createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, logDir
     try { serialized = JSON.stringify(result); } catch { serialized = JSON.stringify({ error: "Tool output could not be serialized" }); }
     if (serialized.length <= maxOutputChars) return result;
     let spilledTo = null;
+    let spillError;
     if (logDir) {
-      fs.mkdirSync(logDir, { recursive: true });
-      spilledTo = path.join(logDir, `tool-output-${crypto.randomUUID()}.json`);
-      const temporary = `${spilledTo}.tmp-${process.pid}`;
-      fs.writeFileSync(temporary, serialized, { mode: 0o600 });
-      fs.renameSync(temporary, spilledTo);
+      const candidate = path.join(logDir, `tool-output-${crypto.randomUUID()}.json`);
+      const temporary = `${candidate}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+      try {
+        fs.mkdirSync(logDir, { recursive: true });
+        fs.writeFileSync(temporary, serialized, { flag: "wx", mode: 0o600 });
+        fs.renameSync(temporary, candidate);
+        spilledTo = candidate;
+      } catch (error) {
+        try { fs.unlinkSync(temporary); } catch { /* best effort cleanup */ }
+        spillError = String(error && (error.code || error.message) || "Spill file could not be written").slice(0, 200);
+      }
     }
-    return { outputTruncated: true, preview: serialized.slice(0, maxOutputChars), spilledTo };
+    const bounded = {};
+    for (const key of ["ok", "newHash", "errorCode", "message", "relativePath", "appliedEdits", "lineCount", "currentHash"]) {
+      if (result && Object.prototype.hasOwnProperty.call(result, key)) {
+        const value = result[key];
+        bounded[key] = typeof value === "string" ? value.slice(0, 500) : value;
+      }
+    }
+    return {
+      ...bounded,
+      outputTruncated: true,
+      preview: serialized.slice(0, maxOutputChars),
+      spilledTo,
+      ...(spillError ? { spillError } : {}),
+    };
   }
 
   function executeToolCall(name, args = {}) {
@@ -90,7 +110,17 @@ function createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, logDir
       case "list_files": result = listFiles({ ...input, workspaceRoot, policy }); break;
       case "search_code": result = searchCode({ ...input, workspaceRoot, policy }); break;
       case "read_file": result = readFile({ ...input, workspaceRoot, policy }); break;
-      case "git_diff": result = getGitDiff({ ...input, workspaceRoot, baseCommit }); break;
+      case "git_diff":
+        try {
+          result = getGitDiff({ ...input, workspaceRoot, baseCommit, policy });
+        } catch (error) {
+          if (error && error.code === "SCOPE_DENIED") {
+            result = { ok: false, errorCode: "SCOPE_DENIED", message: error.message || "Path is outside the permitted workspace scope" };
+          } else {
+            throw error;
+          }
+        }
+        break;
       case "edit_file": result = editFile({ ...input, workspaceRoot, policy }); break;
       case "create_file": result = createFile({ ...input, workspaceRoot, policy }); break;
       case "run_verification": result = verification(input); break;

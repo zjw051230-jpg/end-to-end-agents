@@ -73,6 +73,36 @@ describe("typed file tools and tool runtime", () => {
     expect(fs.readFileSync(path.join(workspaceRoot, "src/batch.txt"), "utf8")).toBe(batchOriginal);
   });
 
+  test("resolves batch edits against the original snapshot", () => {
+    const filePath = path.join(workspaceRoot, "src/snapshot.txt");
+    const original = "first\nsecond\nthird\n";
+    fs.writeFileSync(filePath, original);
+    const result = editFile({
+      workspaceRoot,
+      relativePath: "src/snapshot.txt",
+      expectedHash: computeContentHash(original),
+      edits: [
+        { target: "first", replacement: "first\ninserted" },
+        { target: "third", replacement: "last", startLine: 3, endLine: 3 },
+      ],
+      policy,
+    });
+    expect(result).toMatchObject({ ok: true, appliedEdits: 2 });
+    expect(fs.readFileSync(filePath, "utf8")).toBe("first\ninserted\nsecond\nlast\n");
+
+    const overlap = editFile({
+      workspaceRoot,
+      relativePath: "src/snapshot.txt",
+      expectedHash: computeContentHash("first\ninserted\nsecond\nlast\n"),
+      edits: [
+        { target: "inserted", replacement: "x" },
+        { target: "ted\nsecond", replacement: "y" },
+      ],
+      policy,
+    });
+    expect(overlap).toMatchObject({ ok: false, errorCode: "OVERLAPPING_EDITS" });
+  });
+
   test("create_file creates within scope and refuses to overwrite", () => {
     expect(createFile({ workspaceRoot, relativePath: "src/new/deep.txt", content: "new file\n", policy })).toMatchObject({ ok: true, relativePath: "src/new/deep.txt", lineCount: 1 });
     expect(fs.readFileSync(path.join(workspaceRoot, "src/new/deep.txt"), "utf8")).toBe("new file\n");
@@ -118,6 +148,53 @@ describe("typed file tools and tool runtime", () => {
     expect(indexAfter).toBe(indexBefore);
   });
 
+  test("filters protected paths from model-visible diffs", () => {
+    const privateDirectory = path.join(workspaceRoot, "private");
+    fs.mkdirSync(privateDirectory);
+    fs.writeFileSync(path.join(privateDirectory, "tracked.txt"), "baseline private content\n");
+    git(workspaceRoot, ["add", "--", "private/tracked.txt"]);
+    git(workspaceRoot, ["commit", "-qm", "add private fixture"]);
+    baseCommit = git(workspaceRoot, ["rev-parse", "HEAD"]);
+
+    fs.writeFileSync(path.join(privateDirectory, "tracked.txt"), "changed private content\n");
+    fs.writeFileSync(path.join(privateDirectory, "untracked.txt"), "new private content\n");
+    fs.writeFileSync(path.join(workspaceRoot, "src", "visible.txt"), "visible content\n");
+    const scopedPolicy = createWorkspacePolicy({
+      workspaceRoot,
+      writablePrefixes: ["src"],
+      forbiddenSegments: [".git", "node_modules", ".env", ".env.local", "key", "private"],
+    });
+    const runtime = createToolRuntime({ workspaceRoot, baseCommit, policy: scopedPolicy });
+    const diff = runtime.executeToolCall("git_diff", {});
+    expect(diff.patchText).toContain("visible content");
+    expect(diff.patchText).not.toContain("private content");
+    expect(runtime.executeToolCall("git_diff", { paths: ["private"] })).toMatchObject({ ok: false, errorCode: "SCOPE_DENIED" });
+    expect(runtime.executeToolCall("git_diff", { paths: [".env"] })).toMatchObject({ ok: false, errorCode: "SCOPE_DENIED" });
+
+    const internalState = computeWorkspacePatchState({ workspaceRoot, baseCommit });
+    expect(internalState.changedFiles).toEqual(expect.arrayContaining(["private/tracked.txt", "private/untracked.txt", "src/visible.txt"]));
+  });
+
+  test("preserves untracked bytes and special filenames", () => {
+    const specialPath = path.join(workspaceRoot, "src", 'space name [quote].txt');
+    const binaryPath = path.join(workspaceRoot, "src", "raw.bin");
+    fs.writeFileSync(specialPath, "plain text\n");
+    fs.writeFileSync(binaryPath, Buffer.from([0x00, 0xff, 0x81]));
+    const patch = getGitDiff({ workspaceRoot, baseCommit });
+    expect(patch.patchText).toContain('diff --git "a/src/space\\040name\\040[quote].txt" "b/src/space\\040name\\040[quote].txt"');
+    expect(patch.patchText).toContain("Binary files /dev/null and b/src/raw.bin differ");
+
+    const beforeByteChange = computeWorkspacePatchState({ workspaceRoot, baseCommit }).patchHash;
+    fs.writeFileSync(binaryPath, Buffer.from([0x00, 0xfe, 0x81]));
+    expect(computeWorkspacePatchState({ workspaceRoot, baseCommit }).patchHash).not.toBe(beforeByteChange);
+  });
+
+  test("rejects option-like diff revisions", () => {
+    expect(() => getGitDiff({ workspaceRoot, baseCommit: "--output=unexpected.txt" }))
+      .toThrow(expect.objectContaining({ code: "INVALID_BASE_COMMIT" }));
+    expect(fs.existsSync(path.join(workspaceRoot, "unexpected.txt"))).toBe(false);
+  });
+
   test("tool modes enforce capabilities, mutation versions, and output spilling", () => {
     const explore = createToolRuntime({ workspaceRoot, baseCommit, policy, mode: "explore" });
     expect(explore.executeToolCall("edit_file", {})).toMatchObject({ ok: false, errorCode: "TOOL_NOT_ALLOWED" });
@@ -136,5 +213,29 @@ describe("typed file tools and tool runtime", () => {
     expect(changed.outputTruncated).toBe(true);
     expect(coding.getWorkspaceVersion()).toBe(2);
     expect(coding.getToolSchemas().every((tool) => tool.type === "function")).toBe(true);
+  });
+
+  test("preserves tool outcomes when spilling fails", () => {
+    const blockedLogPath = path.join(tempRoot, "not-a-directory");
+    fs.writeFileSync(blockedLogPath, "blocked\n");
+    const runtime = createToolRuntime({
+      workspaceRoot,
+      baseCommit,
+      policy,
+      maxOutputChars: 1,
+      logDir: blockedLogPath,
+    });
+    const content = "created despite spill failure\n";
+    const result = runtime.executeToolCall("create_file", { relativePath: "src/spill-result.txt", content });
+    expect(result).toMatchObject({
+      ok: true,
+      newHash: computeContentHash(content),
+      outputTruncated: true,
+      spilledTo: null,
+      spillError: expect.any(String),
+    });
+    expect(result.preview).toHaveLength(1);
+    expect(runtime.getWorkspaceVersion()).toBe(1);
+    expect(fs.readFileSync(path.join(workspaceRoot, "src/spill-result.txt"), "utf8")).toBe(content);
   });
 });
