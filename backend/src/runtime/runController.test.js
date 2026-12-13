@@ -6,6 +6,7 @@ const { TaskStore } = require("./taskStore");
 const { createEventStore } = require("./eventStore");
 const { createRunStore } = require("./runStore");
 const { createRunController } = require("./runController");
+const { reduceRunEvents } = require("./runReducer");
 const { createAiRouter } = require("../routes/aiRoutes");
 const { resolveTarget } = require("../ai/workspace/targetResolver");
 const { resolveVerificationProfiles } = require("../ai/verification/verificationProfiles");
@@ -132,6 +133,65 @@ function waitForEvent(eventStore, runId, type) {
 }
 
 describe("durable run runtime", () => {
+  test("reconstructs cache, phase, compaction, and span telemetry from events", async () => {
+    const harness = createHarness({
+      executeRun: async (context) => {
+        context.emit("model.completed", {
+          phase: "explore",
+          promptTokens: 100,
+          completionTokens: 20,
+          totalTokens: 120,
+          cachedTokens: 25,
+          latencyMs: 10,
+          compactedObservations: 2,
+          compactionSavedChars: 300,
+        });
+        context.emit("tool.started", { phase: "explore", tool: "read_file", toolCallId: "trace-read" });
+        context.emit("tool.completed", { phase: "explore", tool: "read_file", toolCallId: "trace-read", durationMs: 17 });
+        context.emit("model.completed", {
+          phase: "coding",
+          usage: { promptTokens: 200, completionTokens: 40, totalTokens: 240, cachedTokens: 50 },
+          latencyMs: 30,
+          compactedObservations: 1,
+          compactionSavedChars: 40,
+        });
+        context.emit("run.verified", { verificationReceipt: { status: "passed" } });
+      },
+    });
+    try {
+      const run = harness.runController.startRun({ requirement: "Rebuild telemetry from persisted events" });
+      await harness.runController.waitForIdle(run.id);
+      const events = harness.eventStore.readEvents(run.id);
+      const reduced = reduceRunEvents(events);
+      const replayed = harness.runController.runStore.replayFromEvents(run.id);
+
+      expect(reduced).toEqual(replayed);
+      expect(reduced.usage).toMatchObject({
+        cacheHitPct: 25,
+        compactedObservations: 3,
+        compactionSavedChars: 340,
+        compactionEvents: 2,
+        byPhase: {
+          explore: { turns: 1, promptTokens: 100, completionTokens: 20, totalTokens: 120, cachedTokens: 25, latencyMs: 10 },
+          coding: { turns: 1, promptTokens: 200, completionTokens: 40, totalTokens: 240, cachedTokens: 50, latencyMs: 30 },
+        },
+      });
+      expect(reduced.timeline.find((entry) => entry.identity === "trace-read")).toMatchObject({
+        phase: "explore",
+        startedAt: expect.any(String),
+        completedAt: expect.any(String),
+        durationMs: 17,
+      });
+      expect(reduced.spans).toHaveLength(2);
+      expect(reduced.spans).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "model", phase: "explore", latencyMs: 10, totalTokens: 120, cachedTokens: 25, seq: expect.any(Number), timestamp: expect.any(String) }),
+        expect.objectContaining({ kind: "model", phase: "coding", latencyMs: 30, totalTokens: 240, cachedTokens: 50, seq: expect.any(Number), timestamp: expect.any(String) }),
+      ]));
+    } finally {
+      cleanup(harness);
+    }
+  });
+
   test("accepts an autonomous task immediately and keeps task reads responsive", async () => {
     const entered = deferred();
     const release = deferred();

@@ -1,6 +1,6 @@
 const { encodeToolResultMessage, sanitizeForPublicTrace, stripThinkTags } = require("../model");
 const { summarizeVerificationFailure } = require("../context/failureSummary");
-const { maskAgedToolMessages } = require("../context/observationBudget");
+const { compactObservationHistory } = require("../context/observationBudget");
 
 const SYSTEM_PREFIX = [
   "You are the coding agent for an isolated repository workspace.",
@@ -20,6 +20,8 @@ async function runBoundedAgentLoop({
   verifyBeforeFinish = async () => ({ ready: false, failedChecks: ["host_check_not_configured"] }),
   onMutation = async () => null,
   onVerification = async () => {},
+  onToolResult = async () => {},
+  compactionOptions,
   verificationProfileIds = ["full"],
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError("messages must be an array");
@@ -38,13 +40,15 @@ async function runBoundedAgentLoop({
       && Number.isFinite(budget.limits?.maxExploreTurns)
       && budget.limits.maxExploreTurns > 1
       && allowance.snapshot.exploreTurns + 1 >= budget.limits.maxExploreTurns;
+    const compaction = compactObservationHistory(messages, compactionOptions);
     const preparedMessages = [
       { role: "system", content: SYSTEM_PREFIX },
-      ...maskAgedToolMessages(messages),
+      ...compaction.messages,
       ...(isFinalExploreTurn
         ? [{ role: "user", content: "Final read-only exploration turn: stop calling tools now and return your final evidence-based AgentPlan JSON immediately." }]
         : []),
     ];
+    const modelStartedAt = Date.now();
     const turn = await modelClient.completeTurn({
       messages: preparedMessages,
       tools: isFinalExploreTurn ? undefined : toolRuntime.getToolSchemas(),
@@ -52,7 +56,13 @@ async function runBoundedAgentLoop({
       signal,
     });
     if (signal?.aborted) return cancelledResult(turns);
-    emit("model.completed", sanitizeForPublicTrace(turn));
+    emit("model.completed", {
+      ...sanitizeForPublicTrace(turn),
+      phase,
+      latencyMs: turn?.latencyMs ?? turn?.usage?.latencyMs ?? (Date.now() - modelStartedAt),
+      compactedObservations: compaction.compactedCount,
+      compactionSavedChars: compaction.savedChars,
+    });
 
     const assistantMessage = turn?.assistantMessage || { role: "assistant", content: "" };
     messages.push(assistantMessage);
@@ -97,33 +107,30 @@ async function runBoundedAgentLoop({
       const previousReceiptId = name === "run_verification"
         ? toolRuntime.getLatestVerificationReceipt?.()?.receiptId
         : null;
+      const toolStartedAt = Date.now();
       let result = parsed.ok
         ? null
         : { ok: false, errorCode: "INVALID_TOOL_ARGUMENTS", message: parsed.message };
+      let successfulFinishChecklist = null;
       const summary = toolSummary(name, parsed.args);
       if (name === "run_verification") emit("verification.started", { profileId: parsed.args?.profileId || null });
-      emit("tool.started", { tool: name || "unknown", toolCallId, summary });
+      emit("tool.started", { tool: name || "unknown", toolCallId, summary, phase, durationMs: 0 });
 
       if (result === null && name === "finish" && phase === "coding") {
         const checklist = await verifyBeforeFinish();
         if (checklist?.ready === true) {
           result = { ok: true, finished: true, checklist };
-          emit("tool.completed", { tool: name, toolCallId, summary: "Host checklist passed", status: "passed" });
-          messages.push(encodeToolResultMessage({ toolCallId, name, result }));
-          return {
-            status: "verified",
-            summary: stripThinkTags(assistantMessage.content || "") || "Host verification passed.",
-            checklist,
-            turns,
-            receipt: checklist.receipt || toolRuntime.getLatestVerificationReceipt?.() || null,
+          successfulFinishChecklist = checklist;
+          result.checklist = checklist;
+        }
+        if (!successfulFinishChecklist) {
+          result = {
+            ok: false,
+            errorCode: "PRE_COMPLETION_CHECKLIST_FAILED",
+            failedChecks: checklist?.failedChecks || ["host_check_not_ready"],
+            message: "Host rejected completion. Run verification or fix each failed checklist item before finishing.",
           };
         }
-        result = {
-          ok: false,
-          errorCode: "PRE_COMPLETION_CHECKLIST_FAILED",
-          failedChecks: checklist?.failedChecks || ["host_check_not_ready"],
-          message: "Host rejected completion. Run verification or fix each failed checklist item before finishing.",
-        };
       } else if (result === null && name === "run_verification"
         && verificationProfileIds.length > 0
         && !verificationProfileIds.includes(parsed.args?.profileId)) {
@@ -164,13 +171,36 @@ async function runBoundedAgentLoop({
         const mutation = await onMutation();
         mutationDetection = mutation?.loopDetection || null;
       }
+      const durationMs = Date.now() - toolStartedAt;
+      try {
+        await onToolResult({
+          phase,
+          toolName: name || "unknown",
+          args: parsed.ok ? parsed.args : null,
+          result,
+          durationMs,
+        });
+      } catch {
+        // Evidence collection and telemetry callbacks must not interrupt the bounded tool loop.
+      }
       emit("tool.completed", {
         tool: name || "unknown",
         toolCallId,
-        summary: resultSummary(result),
+        summary: successfulFinishChecklist ? "Host checklist passed" : resultSummary(result),
         status: result?.ok === false || result?.passed === false ? "failed" : "completed",
+        phase,
+        durationMs,
       });
       messages.push(encodeToolResultMessage({ toolCallId, name, result }));
+      if (successfulFinishChecklist) {
+        return {
+          status: "verified",
+          summary: stripThinkTags(assistantMessage.content || "") || "Host verification passed.",
+          checklist: successfulFinishChecklist,
+          turns,
+          receipt: successfulFinishChecklist.receipt || toolRuntime.getLatestVerificationReceipt?.() || null,
+        };
+      }
 
       const detection = loopDetector?.recordToolCall?.({
         toolName: name,

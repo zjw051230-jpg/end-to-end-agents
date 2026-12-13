@@ -8,6 +8,7 @@ const { runVerificationAsync } = require("../verification/verifier");
 const { evaluatePreCompletionChecklist } = require("../verification/preCompletionChecklist");
 const { createModelClient, stripThinkTags } = require("../model");
 const { buildCompactRepoMap } = require("../context/repoMap");
+const { createExploreEvidenceCollector } = require("../context/exploreHandoff");
 const { buildTaskSpec, buildExecutionPolicy } = require("./executionPolicy");
 const { createRunBudget, DEFAULT_RUN_BUDGETS } = require("./runBudget");
 const { createLoopDetector } = require("./loopDetector");
@@ -83,6 +84,7 @@ function createCodingRunExecutor({
         profiles: profileSet,
         mode: "explore",
       });
+      const exploreCollector = createExploreEvidenceCollector();
       const exploreMessages = [{
         role: "user",
         content: [
@@ -103,11 +105,13 @@ function createCodingRunExecutor({
         loopDetector,
         emit,
         signal,
+        onToolResult: ({ toolName, args, result }) => exploreCollector.recordToolResult({ toolName, args, result }),
       });
       if (signal?.aborted || exploration.status === "cancelled") return { status: "cancelled" };
       if (exploration.status !== "completed") {
         return failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration);
       }
+      const handoff = exploreCollector.buildHandoffDigest();
 
       let plan = parseAgentPlan(exploration.content, request.requirement);
       writeArtifact("plan.json", plan);
@@ -137,10 +141,12 @@ function createCodingRunExecutor({
       const codingMessages = [{
         role: "user",
         content: [
-          "Implement the task using the isolated workspace tools. Read current files and hashes before editing.",
+          "Implement the task using the isolated workspace tools. Use the evidence digest when editing files and inspect additional ranges only when the task requires them.",
+          "Files already inspected during exploration are summarized below with their current `contentHash` values. You can edit inspected files directly using those hashes without re-reading them unless you need unread line ranges or after modifying a file. Batch independent tool calls when possible.",
           "Run only registered verification profiles. Before finishing, pass the host pre-completion checklist.",
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Evidence-based plan:\n${JSON.stringify(plan)}`,
+          `Explored Evidence Digest:\n${handoff.text}`,
           `Registered verification profiles: ${profileSet.map((profile) => profile.id).join(", ")}`,
         ].join("\n\n"),
       }];

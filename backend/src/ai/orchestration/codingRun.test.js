@@ -148,6 +148,48 @@ describe("bounded coding-verify-repair executor", () => {
     expect(JSON.stringify(taskRequest.messages)).toContain("skillHintsAdvisory");
   });
 
+  it("hands explored file hashes and excerpts to coding for a direct first-turn edit", async () => {
+    let codingTurnOne;
+    let exploredEvidence;
+    const harness = createHarness([
+      toolTurn("read_file", { relativePath: "src/services/issueService.js" }, "handoff-explore-read"),
+      planTurn("Use the inspected issue service and its current hash.", ["src/services/issueService.js"]),
+      (request) => {
+        codingTurnOne = request;
+        const userMessage = request.messages.find((message) => message.role === "user");
+        expect(userMessage.content).toContain("You can edit inspected files directly using those hashes without re-reading them");
+        exploredEvidence = parseExploredEvidenceDigest(userMessage.content);
+        const issueService = exploredEvidence.files.find((file) => file.relativePath === "src/services/issueService.js");
+        expect(issueService).toMatchObject({ contentHash: expect.any(String), excerpt: expect.any(String) });
+        expect(issueService.excerpt).toContain("if (filters.q)");
+        return toolTurn("edit_file", {
+          relativePath: issueService.relativePath,
+          expectedHash: issueService.contentHash,
+          edits: [{ target: originalSearchLine, replacement: trimmedSearchLine }],
+        }, "handoff-direct-edit");
+      },
+      toolTurn("run_verification", { profileId: "full" }, "handoff-verification"),
+      toolTurn("finish", {}, "handoff-finish"),
+    ]);
+    const run = harness.controller.startRun({
+      requirement: "Trim surrounding whitespace from Patchboard issue title search queries",
+      requirePlanApproval: false,
+      requireDeliveryApproval: false,
+    });
+    await harness.controller.waitForIdle(run.id);
+
+    const completed = harness.controller.getRun(run.id);
+    expect(completed.status).toBe("verified");
+    expect(exploredEvidence.files.find((file) => file.relativePath === "src/services/issueService.js").contentHash).toEqual(expect.any(String));
+    expect(codingTurnOne.messages.filter((message) => message.role === "tool")).toHaveLength(0);
+    const codingTools = completed.timeline.filter((entry) => entry.kind === "tool" && entry.phase === "coding").map((entry) => entry.tool);
+    expect(codingTools[0]).toBe("edit_file");
+    expect(codingTools).not.toContain("read_file");
+    expect(completed.usage.byPhase.explore.turns).toBeGreaterThanOrEqual(1);
+    expect(completed.usage.byPhase.coding.turns).toBeGreaterThanOrEqual(1);
+    expect(completed.spans.length).toBeGreaterThan(0);
+  });
+
   it("keeps canonical verification receipts durable when tool observations are truncated and supports on-demand delivery approval", async () => {
     const harness = createHarness(happyTurns(trimmedSearchLine), { maxOutputChars: 48 });
     try {
@@ -367,6 +409,16 @@ function toolResult(request, id) {
   const message = [...request.messages].reverse().find((entry) => entry.role === "tool" && entry.tool_call_id === id);
   if (!message) throw new Error(`Missing tool result ${id}`);
   return JSON.parse(message.content);
+}
+
+function parseExploredEvidenceDigest(content) {
+  const marker = "Explored Evidence Digest:\n";
+  const markerIndex = content.indexOf(marker);
+  if (markerIndex < 0) throw new Error("Missing explored evidence digest");
+  const start = markerIndex + marker.length;
+  const end = content.indexOf("\n\nRegistered verification profiles:", start);
+  if (end < 0) throw new Error("Missing end of explored evidence digest");
+  return JSON.parse(content.slice(start, end));
 }
 
 async function waitForStatus(controller, runId, status) {

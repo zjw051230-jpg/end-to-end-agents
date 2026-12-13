@@ -52,6 +52,7 @@ function reduceEvent(current, event, payload) {
         artifacts: [],
         approvals: {},
         timeline: [],
+        spans: [],
         ...(payload.targetPath ? { targetPath: payload.targetPath } : {}),
         ...(payload.metadata && typeof payload.metadata === "object" ? { metadata: payload.metadata } : {}),
         ...(payload.parentRunId ? { parentRunId: payload.parentRunId } : {}),
@@ -99,12 +100,30 @@ function reduceEvent(current, event, payload) {
       };
     case "model.completed":
       if (!current) return current;
+      const modelUsage = payload.usage || payload;
+      const phase = normalizedPhase(payload.phase ?? modelUsage.phase);
+      const latencyMs = number(payload.latencyMs ?? modelUsage.latencyMs ?? modelUsage.latency_ms);
+      const usage = addUsage(current.usage, {
+        ...modelUsage,
+        phase,
+        latencyMs,
+        compactedObservations: payload.compactedObservations ?? modelUsage.compactedObservations,
+        compactionSavedChars: payload.compactionSavedChars ?? modelUsage.compactionSavedChars,
+      });
+      const promptTokens = number(modelUsage.promptTokens ?? modelUsage.inputTokens ?? modelUsage.prompt_tokens);
+      const completionTokens = number(modelUsage.completionTokens ?? modelUsage.outputTokens ?? modelUsage.completion_tokens);
       return {
         ...current,
-        usage: addUsage(current.usage, {
-          ...(payload.usage || payload),
-          latencyMs: payload.latencyMs ?? payload.usage?.latencyMs ?? 0,
-        }),
+        usage,
+        spans: [...(current.spans || []), {
+          kind: "model",
+          phase,
+          latencyMs,
+          totalTokens: number(modelUsage.totalTokens ?? modelUsage.total_tokens, promptTokens + completionTokens),
+          cachedTokens: number(modelUsage.cachedTokens ?? modelUsage.cached_tokens),
+          seq: event.seq,
+          timestamp,
+        }],
       };
     case "tool.started":
     case "tool.completed":
@@ -164,21 +183,63 @@ function reduceEvent(current, event, payload) {
 }
 
 function emptyUsage() {
-  return { turns: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, reasoningTokens: 0, latencyMs: 0 };
+  const emptyPhase = () => ({ turns: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, latencyMs: 0 });
+  return {
+    turns: 0,
+    toolCalls: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    cacheHitPct: 0,
+    reasoningTokens: 0,
+    latencyMs: 0,
+    byPhase: { explore: emptyPhase(), coding: emptyPhase() },
+    compactedObservations: 0,
+    compactionSavedChars: 0,
+    compactionEvents: 0,
+  };
 }
 
 function addUsage(current = emptyUsage(), incoming = {}) {
   const promptTokens = number(incoming.promptTokens ?? incoming.inputTokens ?? incoming.prompt_tokens);
   const completionTokens = number(incoming.completionTokens ?? incoming.outputTokens ?? incoming.completion_tokens);
+  const cachedTokens = number(incoming.cachedTokens ?? incoming.cached_tokens);
+  const phase = normalizedPhase(incoming.phase);
+  const phaseUsage = current.byPhase?.[phase] || { turns: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, latencyMs: 0 };
+  const totalTokens = number(incoming.totalTokens ?? incoming.total_tokens, promptTokens + completionTokens);
+  const latencyMs = number(incoming.latencyMs ?? incoming.latency_ms);
+  const compactedObservations = number(incoming.compactedObservations);
+  const compactionSavedChars = number(incoming.compactionSavedChars);
+  // Compaction counters are cumulative totals across model.completed events.
   return {
+    ...current,
     turns: number(current.turns) + 1,
     toolCalls: number(current.toolCalls),
     promptTokens: number(current.promptTokens) + promptTokens,
     completionTokens: number(current.completionTokens) + completionTokens,
-    totalTokens: number(current.totalTokens) + number(incoming.totalTokens ?? incoming.total_tokens, promptTokens + completionTokens),
-    cachedTokens: number(current.cachedTokens) + number(incoming.cachedTokens ?? incoming.cached_tokens),
+    totalTokens: number(current.totalTokens) + totalTokens,
+    cachedTokens: number(current.cachedTokens) + cachedTokens,
+    cacheHitPct: number(current.promptTokens) + promptTokens > 0
+      ? Math.round(((number(current.cachedTokens) + cachedTokens) / (number(current.promptTokens) + promptTokens)) * 1000) / 10
+      : 0,
     reasoningTokens: number(current.reasoningTokens) + number(incoming.reasoningTokens ?? incoming.reasoning_tokens),
-    latencyMs: number(current.latencyMs) + number(incoming.latencyMs ?? incoming.latency_ms),
+    latencyMs: number(current.latencyMs) + latencyMs,
+    byPhase: {
+      explore: current.byPhase?.explore || { turns: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, latencyMs: 0 },
+      coding: current.byPhase?.coding || { turns: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, latencyMs: 0 },
+      [phase]: {
+        turns: number(phaseUsage.turns) + 1,
+        promptTokens: number(phaseUsage.promptTokens) + promptTokens,
+        completionTokens: number(phaseUsage.completionTokens) + completionTokens,
+        totalTokens: number(phaseUsage.totalTokens) + totalTokens,
+        cachedTokens: number(phaseUsage.cachedTokens) + cachedTokens,
+        latencyMs: number(phaseUsage.latencyMs) + latencyMs,
+      },
+    },
+    compactedObservations: number(current.compactedObservations) + compactedObservations,
+    compactionSavedChars: number(current.compactionSavedChars) + compactionSavedChars,
+    compactionEvents: number(current.compactionEvents) + (compactedObservations > 0 || compactionSavedChars > 0 ? 1 : 0),
   };
 }
 
@@ -198,7 +259,7 @@ function applyToolEvent(current, type, payload, timestamp, sequence) {
     }
   }
   const identity = explicitIdentity || timeline[existingIndex]?.identity || "event-" + sequence;
-  const summary = compactToolSummary(type, tool, identity, payload, timestamp);
+  const summary = compactToolSummary(type, tool, identity, payload, timestamp, timeline[existingIndex]);
   let toolCalls = number(current.usage.toolCalls);
   if (type === "tool.started") {
     toolCalls += 1;
@@ -212,11 +273,37 @@ function applyToolEvent(current, type, payload, timestamp, sequence) {
   return { ...current, usage: { ...current.usage, toolCalls }, timeline };
 }
 
-function compactToolSummary(type, tool, identity, payload, timestamp) {
-  const entry = { kind: "tool", identity, tool, status: type === "tool.started" ? "started" : "completed", timestamp };
+function compactToolSummary(type, tool, identity, payload, timestamp, previous = {}) {
+  const startedAt = type === "tool.started"
+    ? payload.startedAt ?? timestamp
+    : previous.startedAt ?? payload.startedAt ?? timestamp;
+  const completedAt = type === "tool.completed" ? payload.completedAt ?? timestamp : previous.completedAt;
+  const durationFallback = completedAt === undefined ? number(previous.durationMs) : elapsedMilliseconds(startedAt, completedAt);
+  const entry = {
+    ...previous,
+    kind: "tool",
+    identity,
+    tool,
+    status: type === "tool.started" ? "started" : "completed",
+    timestamp,
+    phase: payload.phase ?? previous.phase ?? "coding",
+    startedAt,
+    durationMs: number(payload.durationMs, durationFallback),
+  };
+  if (completedAt !== undefined) entry.completedAt = completedAt;
   if (payload.summary) entry.summary = String(payload.summary).slice(0, 240);
   if (payload.status) entry.resultStatus = payload.status;
   return entry;
+}
+
+function elapsedMilliseconds(startedAt, completedAt) {
+  const start = typeof startedAt === "number" ? startedAt : Date.parse(startedAt);
+  const end = typeof completedAt === "number" ? completedAt : Date.parse(completedAt);
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0;
+}
+
+function normalizedPhase(phase) {
+  return phase === "explore" ? "explore" : "coding";
 }
 
 function upsertArtifact(artifacts, artifact) {
