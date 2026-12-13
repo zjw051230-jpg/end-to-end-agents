@@ -18,6 +18,7 @@ async function main() {
   const options = parseArgs(process.argv.slice(2));
   const skillIds = options.all ? Object.keys(skillRequirements) : [options.skill || "article-word-stats"];
   const config = getConfig();
+  const targetRepoPath = config.targetRepoPath || config.conduitRepoPath;
   const reports = [];
 
   for (const skillId of skillIds) {
@@ -26,7 +27,7 @@ async function main() {
     }
 
     reports.push(runSkillSmoke({
-      config,
+      config: { ...config, targetRepoPath },
       skillId,
       requirement: options.requirement || skillRequirements[skillId],
       baseBranch: options.base,
@@ -35,7 +36,7 @@ async function main() {
 
   const summary = {
     runner: "smokeFullFlow",
-    repoRoot: config.conduitRepoPath,
+    repoRoot: targetRepoPath,
     remoteExecution: "not_attempted",
     reports,
     failed: reports.filter((report) => report.status !== "passed").length,
@@ -46,11 +47,12 @@ async function main() {
 }
 
 function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
+  const targetRepoPath = config.targetRepoPath || config.conduitRepoPath;
   const report = {
     skillId,
     requirement,
     status: "running",
-    repoRoot: config.conduitRepoPath,
+    repoRoot: targetRepoPath,
     preflight: {},
     stages: [],
     rag: {},
@@ -65,9 +67,9 @@ function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
   };
 
   try {
-    const initialStatus = git(config.conduitRepoPath, ["status", "--porcelain"], { trim: false });
-    const initialBranch = git(config.conduitRepoPath, ["branch", "--show-current"]);
-    const initialHead = git(config.conduitRepoPath, ["rev-parse", "HEAD"], { allowFailure: true });
+    const initialStatus = git(targetRepoPath, ["status", "--porcelain"], { trim: false });
+    const initialBranch = git(targetRepoPath, ["branch", "--show-current"]);
+    const initialHead = git(targetRepoPath, ["rev-parse", "HEAD"], { allowFailure: true });
 
     if (initialStatus.trim()) {
       report.preflight = {
@@ -86,12 +88,12 @@ function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
     }
 
     if (baseBranch) {
-      git(config.conduitRepoPath, ["switch", baseBranch]);
+      git(targetRepoPath, ["switch", baseBranch]);
     }
 
-    const preStatus = git(config.conduitRepoPath, ["status", "--porcelain"], { trim: false });
-    const preBranch = git(config.conduitRepoPath, ["branch", "--show-current"]);
-    const preHead = git(config.conduitRepoPath, ["rev-parse", "HEAD"], { allowFailure: true });
+    const preStatus = git(targetRepoPath, ["status", "--porcelain"], { trim: false });
+    const preBranch = git(targetRepoPath, ["branch", "--show-current"]);
+    const preHead = git(targetRepoPath, ["rev-parse", "HEAD"], { allowFailure: true });
     report.preflight = {
       initialBranch,
       initialHead,
@@ -148,7 +150,7 @@ function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
       });
     }
 
-    const repeatWrite = applyCodeChanges({ repoRoot: config.conduitRepoPath, dsl: task.dsl });
+    const repeatWrite = applyCodeChanges({ repoRoot: targetRepoPath, dsl: task.dsl });
     report.idempotence = {
       status: repeatWrite.status,
       changedFiles: repeatWrite.changedFiles || [],
@@ -171,7 +173,7 @@ function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
       });
     }
 
-    const deliveryPreview = createDeliveryPreview({ repoRoot: config.conduitRepoPath, task });
+    const deliveryPreview = createDeliveryPreview({ repoRoot: targetRepoPath, task });
     report.deliveryPreview = summarizeDeliveryPreview(deliveryPreview);
     if (!deliveryPreview.hasChanges) {
       report.failures.push({
@@ -187,7 +189,7 @@ function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
     }
 
     if (report.failures.length === 0) {
-      const localCommit = createLocalCommit({ repoRoot: config.conduitRepoPath, task });
+      const localCommit = createLocalCommit({ repoRoot: targetRepoPath, task });
       report.localCommit = {
         status: localCommit.status,
         branchName: localCommit.branchName,
@@ -199,7 +201,7 @@ function runSkillSmoke({ config, skillId, requirement, baseBranch }) {
       report.localCommit = { status: "skipped_due_to_failures" };
     }
 
-    const remotePreview = createRemotePreview({ repoRoot: config.conduitRepoPath, task });
+    const remotePreview = createRemotePreview({ repoRoot: targetRepoPath, task });
     report.remotePreview = {
       status: remotePreview.status,
       ready: remotePreview.readiness.ready,

@@ -3,16 +3,22 @@ require("dotenv").config({ path: path.resolve(__dirname, "../../.env") });
 
 const projectRoot = path.resolve(__dirname, "../..");
 
-function getConfig() {
+function getConfig(env = process.env) {
+  const targetRepoPath = path.resolve(projectRoot, env.TARGET_REPO_PATH || env.CONDUIT_REPO_PATH || "../conduit-realworld-example-app");
+  const apiKey = env.LLM_API_KEY || env.ARK_API_KEY || "";
+  const model = env.LLM_MODEL || env.ARK_MODEL || "";
+  const baseUrl = env.LLM_BASE_URL || env.ARK_BASE_URL || "https://api.minimaxi.com/v1";
+  const provider = env.LLM_API_KEY || env.LLM_MODEL || env.LLM_BASE_URL ? "llm" : (env.ARK_API_KEY || env.ARK_MODEL || env.ARK_BASE_URL ? "ark" : "minimax");
+
   return {
-    port: Number(process.env.PORT || 4000),
+    port: Number(env.PORT || 4000),
     projectRoot,
-    conduitRepoPath: path.resolve(projectRoot, process.env.CONDUIT_REPO_PATH || "../conduit-realworld-example-app"),
-    ark: {
-      apiKey: process.env.ARK_API_KEY || "",
-      model: process.env.ARK_MODEL || "",
-      baseUrl: process.env.ARK_BASE_URL || "https://ark.cn-beijing.volces.com/api/v3",
-    },
+    targetRepoPath,
+    conduitRepoPath: targetRepoPath,
+    targetRepoExplicit: Boolean(env.TARGET_REPO_PATH || env.CONDUIT_REPO_PATH),
+    llm: { apiKey, model, baseUrl, provider },
+    ark: { apiKey, model, baseUrl },
+    agentMode: String(env.AGENT_MODE || "legacy").toLowerCase(),
   };
 }
 
