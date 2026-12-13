@@ -102,8 +102,8 @@ function outcomeStatus(result) {
   if (result._trialCount && result._passCount > 0 && result._passCount < result._trialCount) {
     return `FAIL (${result._passCount}/${result._trialCount})`;
   }
-  const publicPassed = result.publicRegression?.passed ?? result.publicVerification?.passed ?? result.regressionPassed;
-  const accepted = result.accepted ?? result.hiddenAcceptance?.passed;
+  const publicPassed = result.publicPassed ?? result.publicRegression?.passed ?? result.publicVerification?.passed ?? result.regressionPassed;
+  const accepted = result.accepted ?? result.hiddenPassed ?? result.hiddenAcceptance?.passed;
   if (result.passed === true || (result.verified === true && accepted === true && publicPassed === true)) return "PASS";
   return "FAIL";
 }
@@ -118,17 +118,24 @@ function aggregateResults(results) {
   };
   const passedCount = results.filter((item) => outcomeStatus(item) === "PASS").length;
   const first = results[0];
-  const publicPassed = booleans((item) => item.publicRegression?.passed ?? item.publicVerification?.passed ?? item.regressionPassed);
-  const hiddenPassed = booleans((item) => item.hiddenAcceptance?.passed ?? item.accepted);
+  const publicPassed = booleans((item) => item.publicPassed ?? item.publicRegression?.passed ?? item.publicVerification?.passed ?? item.regressionPassed);
+  const hiddenPassed = booleans((item) => item.hiddenPassed ?? item.hiddenAcceptance?.passed ?? item.accepted);
+  const tokens = results.reduce((total, item) => total + numeric(item?.tokens ?? item?.usage?.totalTokens ?? item?.totalTokens), 0);
+  const durationMs = results.reduce((total, item) => total + numeric(item?.durationMs ?? item?.latencyMs), 0);
+  const turns = results.reduce((total, item) => total + numeric(item?.turns ?? item?.usage?.turns), 0);
+  const toolCalls = results.reduce((total, item) => total + numeric(item?.toolCalls ?? item?.usage?.toolCalls), 0);
   return {
     ...first,
     passed: passedCount === results.length,
-    publicRegression: typeof publicPassed === "boolean" ? { passed: publicPassed } : first.publicRegression,
-    hiddenAcceptance: typeof hiddenPassed === "boolean" ? { passed: hiddenPassed } : first.hiddenAcceptance,
-    turns: results.reduce((total, item) => total + numeric(resultCount(item, "turns", "turns")), 0),
-    toolCalls: results.reduce((total, item) => total + numeric(resultCount(item, "toolCalls", "toolCalls")), 0),
-    totalTokens: results.reduce((total, item) => total + numeric(item?.usage?.totalTokens ?? item?.totalTokens), 0),
-    durationMs: results.reduce((total, item) => total + numeric(item?.durationMs), 0),
+    publicPassed,
+    hiddenPassed,
+    accepted: hiddenPassed,
+    turns,
+    toolCalls,
+    tokens,
+    totalTokens: tokens,
+    durationMs,
+    usage: undefined,
     _passCount: passedCount,
     _trialCount: results.length,
   };
@@ -333,8 +340,8 @@ function EvalDashboardPanel() {
                   const trials = resultForTask(selectedReport, task.id, resultMap, activeArm);
                   const result = aggregateResults(trials);
                   const status = outcomeStatus(result);
-                  const publicRegression = result?.publicRegression?.passed ?? result?.publicVerification?.passed ?? result?.regressionPassed;
-                  const hiddenAcceptance = result?.hiddenAcceptance?.passed ?? result?.accepted;
+                  const publicRegression = result?.publicPassed ?? result?.publicRegression?.passed ?? result?.publicVerification?.passed ?? result?.regressionPassed;
+                  const hiddenAcceptance = result?.hiddenPassed ?? result?.hiddenAcceptance?.passed ?? result?.accepted;
                   const turns = resultCount(result, "turns", "turns");
                   const tools = resultCount(result, "toolCalls", "toolCalls");
                   return (
@@ -347,8 +354,8 @@ function EvalDashboardPanel() {
                       <td>{typeof publicRegression === "boolean" ? (publicRegression ? "PASS" : "FAIL") : "Not run"}</td>
                       <td>{typeof hiddenAcceptance === "boolean" ? (hiddenAcceptance ? "PASS" : "FAIL") : "Not run"}</td>
                       <td>{count(turns)} / {count(tools)}</td>
-                      <td>{count(result?.usage?.totalTokens ?? result?.totalTokens)}</td>
-                      <td>{count(result?.durationMs)} ms</td>
+                      <td>{count(result?.tokens ?? result?.totalTokens ?? result?.usage?.totalTokens)}</td>
+                      <td>{count(result?.durationMs ?? result?.latencyMs)} ms</td>
                     </tr>
                   );
                 })}

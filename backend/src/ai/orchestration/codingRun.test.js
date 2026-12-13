@@ -345,6 +345,21 @@ describe("bounded coding-verify-repair executor", () => {
     expect(cancelledHarness.controller.getRun(cancelRun.id).status).toBe("cancelled");
     expect(cancelledHarness.controller.eventStore.readEvents(cancelRun.id).some((event) => event.type === "run.failed")).toBe(false);
   });
+
+  it("revalidates explored evidence after plan approval", async () => {
+    const harness = createHarness(happyTurns(trimmedSearchLine));
+    const run = harness.controller.startRun({ requirement: "Trim whitespace from title search queries", requirePlanApproval: true, requireDeliveryApproval: false });
+    await waitForStatus(harness.controller, run.id, "awaiting_plan_approval");
+    const workspaceParent = path.join(harness.temporaryRoot, "runtime-workspaces");
+    const workspaceName = fs.readdirSync(workspaceParent).find((name) => fs.existsSync(path.join(workspaceParent, name, "src/services/issueService.js")));
+    const sourcePath = path.join(workspaceParent, workspaceName, "src/services/issueService.js");
+    const changed = fs.readFileSync(sourcePath, "utf8").replace(originalSearchLine, `${originalSearchLine}\n  // changed while plan approval was pending`);
+    fs.writeFileSync(sourcePath, changed);
+    harness.controller.approveRun(run.id, { gate: "plan", decision: "approve" });
+    await harness.controller.waitForIdle(run.id);
+    const firstCoding = harness.provider.requests[2].messages.map((message) => message.content || "").join("\n");
+    expect(firstCoding).not.toContain("Explored Evidence Digest:\n- src/services/issueService.js");
+  });
 });
 
 function createHarness(turns, options = {}) {

@@ -43,29 +43,22 @@ function parsePatchSections(patchText) {
   });
 
   return sections.map((section) => {
-    let inHunk = false;
-    let oldRemaining = 0;
-    let newRemaining = 0;
-    let additions = 0;
-    let deletions = 0;
-    section.lines.forEach((line) => {
+    let inHunk = false, oldRemaining = 0, newRemaining = 0, oldLine = 1, newLine = 1;
+    const typedLines = section.lines.map((line) => {
       if (line.startsWith("@@")) {
         const hunk = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
-        oldRemaining = hunk ? Number(hunk[2] ?? 1) : 0;
-        newRemaining = hunk ? Number(hunk[4] ?? 1) : 0;
-        inHunk = true;
-      } else if (inHunk) {
-        const marker = line[0];
-        if (marker === "+") { additions += 1; newRemaining -= 1; }
-        else if (marker === "-") { deletions += 1; oldRemaining -= 1; }
-        else if (marker === " ") { oldRemaining -= 1; newRemaining -= 1; }
-        else if (marker !== "\\") inHunk = false;
-        if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
-      } else if (line.startsWith("--- ") || line.startsWith("+++ ")) {
-        inHunk = false;
+        oldRemaining = hunk ? Number(hunk[2] ?? 1) : 0; newRemaining = hunk ? Number(hunk[4] ?? 1) : 0;
+        oldLine = hunk ? Number(hunk[1]) : 1; newLine = hunk ? Number(hunk[3]) : 1; inHunk = true;
+        return { kind: "hunk", text: line };
       }
+      if (line.startsWith("\\") && line.includes("No newline at end of file")) return { kind: "no_newline", text: line };
+      if (inHunk && line.startsWith("+")) { const typed = { kind: "add", oldLine: null, newLine: newLine++, text: line.slice(1) }; newRemaining -= 1; if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false; return typed; }
+      if (inHunk && line.startsWith("-")) { const typed = { kind: "del", oldLine: oldLine++, newLine: null, text: line.slice(1) }; oldRemaining -= 1; if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false; return typed; }
+      if (inHunk && line.startsWith(" ")) { const typed = { kind: "context", oldLine: oldLine++, newLine: newLine++, text: line.slice(1) }; oldRemaining -= 1; newRemaining -= 1; if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false; return typed; }
+      if (!inHunk && (/^---\s/.test(line) || /^\+\+\+\s/.test(line))) return { kind: "meta", text: line };
+      return { kind: inHunk ? "context" : "meta", oldLine: null, newLine: null, text: line };
     });
-    return { ...section, additions, deletions };
+    return { ...section, typedLines, additions: typedLines.filter((line) => line.kind === "add").length, deletions: typedLines.filter((line) => line.kind === "del").length };
   });
 }
 
@@ -107,6 +100,16 @@ function parseSplitRows(lines) {
   };
 
   lines.forEach((line) => {
+    if (typeof line === "object") {
+      if (line.kind === "hunk") { flushChanges(); oldLine = line.oldLine || oldLine; newLine = line.newLine || newLine; rows.push({ type: "hunk", text: line.text }); return; }
+      if (line.kind === "no_newline") { flushChanges(); rows.push({ type: "no_newline", text: line.text }); return; }
+      if (line.kind === "meta") { flushChanges(); if (line.text) rows.push({ type: "meta", text: line.text }); return; }
+      if (line.kind === "del") { removed.push({ line: line.oldLine, text: line.text }); return; }
+      if (line.kind === "add") { added.push({ line: line.newLine, text: line.text }); return; }
+      flushChanges();
+      rows.push({ type: "context", old: { line: line.oldLine, text: line.text }, next: { line: line.newLine, text: line.text } });
+      return;
+    }
     if (line.startsWith("@@")) {
       flushChanges();
       ({ old: oldLine, next: newLine } = hunkStart(line));
@@ -246,10 +249,10 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
               <h4>{section.path}</h4>
               {viewMode === "unified" ? (
                 <pre className="diff-code">
-                  {section.lines.map((line, index) => (
-                    <span className={lineClass(line)} key={`${section.path}-${index}`}>
+                      {section.typedLines.map((line, index) => (
+                    <span className={`diff-line diff-line--${({ add: "addition", del: "deletion", no_newline: "meta" })[line.kind] || line.kind}`} key={`${section.path}-${index}`}>
                       <span className="diff-line-number" aria-hidden="true">{index + 1}</span>
-                      <span className="diff-line-content">{line || " "}</span>
+                      <span className="diff-line-content">{line.kind === "add" ? `+${line.text}` : line.kind === "del" ? `-${line.text}` : line.text || " "}</span>
                     </span>
                   ))}
                 </pre>
@@ -260,8 +263,8 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
                       <div role="columnheader">Old</div>
                       <div role="columnheader">New</div>
                     </div>
-                    {parseSplitRows(section.lines).map((row, index) => {
-                      if (row.type === "hunk" || row.type === "meta") {
+                    {parseSplitRows(section.typedLines).map((row, index) => {
+                      if (row.type === "hunk" || row.type === "meta" || row.type === "no_newline") {
                         return <div className={`diff-split-full diff-split-full--${row.type}`} role="row" key={`${index}-${row.type}`}><span role="cell">{row.text}</span></div>;
                       }
                       return (

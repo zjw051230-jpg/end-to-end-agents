@@ -529,6 +529,20 @@ describe("CodingRunWorkbench", () => {
     expect(within(sourceLineRow).getAllByText("11")).toHaveLength(2);
   });
 
+  test("F11 classifies hunk-aware prefixes and keeps no-newline metadata after changes in both views", () => {
+    const patch = ["diff --git a/src/example.js b/src/example.js", "--- a/src/example.js", "+++ b/src/example.js", "@@ -1 +1 @@", "--- bar", "+++ foo", "\\ No newline at end of file"].join("\n");
+    const { container } = render(<UnifiedDiffView patchText={patch} changedFiles={["src/example.js"]} />);
+    expect(container.querySelector(".diff-line--deletion .diff-line-content")?.textContent).toBe("--- bar");
+    expect(container.querySelector(".diff-line--addition .diff-line-content")?.textContent).toBe("+++ foo");
+    expect([...container.querySelectorAll(".diff-line--meta .diff-line-content")].some((node) => node.textContent === "\\ No newline at end of file")).toBe(true);
+    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+    const rows = [...container.querySelectorAll(".diff-split-table [role='row']")];
+    const changeIndex = rows.findIndex((row) => row.classList.contains("diff-split-row") && row.textContent.includes("bar") && row.textContent.includes("foo"));
+    const markerIndex = rows.findIndex((row) => row.textContent.includes("No newline at end of file"));
+    expect(changeIndex).toBeGreaterThan(-1);
+    expect(markerIndex).toBeGreaterThan(changeIndex);
+  });
+
   test("F12 orders same-millisecond tool and model spans by durable sequence", () => {
     const timestamp = "2026-12-14T10:00:00.123Z";
     const { container } = render(<TraceWaterfallPanel run={{
@@ -580,6 +594,20 @@ describe("CodingRunWorkbench", () => {
     fireEvent.change(armSelector, { target: { value: "search-edit" } });
     expect(within(matrix).getByText("PASS")).toBeTruthy();
     expect(within(matrix).queryByText("FAIL")).toBeNull();
+  });
+
+  test("F13 displays projected check outcomes and sums projected multi-trial usage", async () => {
+    fetchEvalTasks.mockResolvedValue({ tasks: [{ id: "T01", title: "Projected results" }] });
+    fetchEvalReports.mockResolvedValue({ reports: [{ runner: "ablationRunner", fileName: "eval-projected.json", arms: ["search-edit"], byArm: { "search-edit": { results: [
+      { taskId: "T01", passed: true, publicPassed: true, hiddenPassed: true, accepted: true, turns: 2, toolCalls: 3, tokens: 100, durationMs: 120 },
+      { taskId: "T01", passed: true, publicPassed: true, hiddenPassed: true, accepted: true, turns: 4, toolCalls: 5, tokens: 250, durationMs: 180 },
+    ] } } }] });
+    render(<EvalDashboardPanel />);
+    const matrix = await screen.findByRole("region", { name: "Patchboard task matrix" });
+    expect(within(matrix).getAllByText("PASS")).toHaveLength(3);
+    expect(within(matrix).getByText("350")).toBeTruthy();
+    expect(within(matrix).getByText("300 ms")).toBeTruthy();
+    expect(within(matrix).getByText("6 / 8")).toBeTruthy();
   });
 
   test("F14 preserves a report selected during refresh and falls back when it disappears", async () => {

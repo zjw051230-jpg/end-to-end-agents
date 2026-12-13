@@ -3,6 +3,9 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const MAX_RECORD_CHARS = 600;
+const MAX_KEYWORD_LEN = 100;
+const MAX_KEYWORDS = 12;
+const MAX_PATH_LEN = 120;
 const DEFAULT_MEMORY_DIR = path.resolve(__dirname, "../../../../.ai-runs/memory");
 const SAFE_FAILURES = Object.freeze({
   AGENT_LOOP_STALLED: "The agent loop stalled before verified completion.",
@@ -37,7 +40,8 @@ function distillRunLesson({ runId, targetId, scopeKey, requirement, status, chan
   const cleanRequirement = cleanText(requirement, 160);
   const code = typeof errorCode === "string" ? errorCode : typeof error?.code === "string" ? error.code : "";
   const reason = SAFE_FAILURES[code] || "The run did not complete successfully; inspect the scoped result before retrying.";
-  const keywords = unique(`${cleanRequirement} ${touchedPaths.join(" ")}`.toLowerCase().match(/[a-z0-9_-]{2,}/g) || []).slice(0, 12);
+  const keywords = unique(`${cleanRequirement} ${touchedPaths.join(" ")}`.toLowerCase().match(/[a-z0-9_-]{2,}/g) || [])
+    .map((token) => token.slice(0, MAX_KEYWORD_LEN)).filter((token) => token.length >= 2).slice(0, MAX_KEYWORDS);
   const repairs = Number.isFinite(Number(repairRounds)) ? Math.max(0, Math.min(20, Math.floor(Number(repairRounds)))) : 0;
   const layerSummary = touchedPaths.length ? `Updated ${touchedPaths.slice(0, 3).join(", ")}` : "No scoped file changes were recorded";
   const lesson = {
@@ -68,7 +72,7 @@ function retrieveRelevantLessons({ targetId, scopeKey, query = "", candidatePath
   const lessons = readLessons(sourcePath)
     .filter((lesson) => typeof scopeKey === "string"
       ? lesson.scopeKey === scopeKey
-      : lesson.targetId === cleanText(targetId, 80))
+      : lesson.scopeKey === undefined && cleanText(targetId, 80) === "patchboard" && lesson.targetId === "patchboard")
     .map((lesson) => ({ lesson, score: lessonScore(lesson, queryTokens, paths) }))
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || b.lesson.createdAt.localeCompare(a.lesson.createdAt));
@@ -124,8 +128,8 @@ function validLesson(item) {
     && typeof item.targetId === "string" && item.targetId.length <= 80
     && (item.scopeKey === undefined || (typeof item.scopeKey === "string" && item.scopeKey.length <= 300))
     && ["success", "failure"].includes(item.outcome)
-    && Array.isArray(item.keywords) && item.keywords.length <= 12 && item.keywords.every((value) => typeof value === "string" && value.length <= 100)
-    && Array.isArray(item.touchedPaths) && item.touchedPaths.length <= 8 && item.touchedPaths.every((value) => typeof value === "string" && value.length <= 120)
+    && Array.isArray(item.keywords) && item.keywords.length <= MAX_KEYWORDS && item.keywords.every((value) => typeof value === "string" && value.length <= MAX_KEYWORD_LEN)
+    && Array.isArray(item.touchedPaths) && item.touchedPaths.length <= 8 && item.touchedPaths.every((value) => typeof value === "string" && value.length <= MAX_PATH_LEN)
     && Number.isInteger(item.repairRounds) && item.repairRounds >= 0 && item.repairRounds <= 20
     && typeof item.takeaway === "string" && item.takeaway.length <= 220
     && (item.pitfall === null || (typeof item.pitfall === "string" && item.pitfall.length <= 150))

@@ -5,7 +5,7 @@ const { createScriptedProvider } = require("../../model");
 const { runHiddenAcceptance } = require("./acceptanceRunner");
 const { aggregateEvalMetrics } = require("./metrics");
 const { runCodingEvalSuite } = require("./codingEvalRunner");
-const { runAblationSuite, ABLATION_ARMS } = require("./ablationRunner");
+const { runAblationSuite, ABLATION_ARMS, isVerificationReceiptValid } = require("./ablationRunner");
 const { createAiRouter } = require("../../../routes/aiRoutes");
 const { TaskStore } = require("../../../runtime/taskStore");
 const { spawnSync } = require("node:child_process");
@@ -25,6 +25,44 @@ describe("coding agent evaluation harness", () => {
       expect(result.testsExecuted).toBeGreaterThan(0);
     }
   }, 60000);
+
+  it("requires T07 transition filtering instead of baseline markup or unrelated workflow copy", async () => {
+    const acceptanceTestPath = path.join(acceptanceRoot, "T07.acceptance.test.js");
+    const baseline = await runHiddenAcceptance({ workspaceRoot: baselineWorkspace, acceptanceTestPath });
+    expect(baseline.passed).toBe(false);
+
+    const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "t07-projection-"));
+    const workspaceRoot = path.join(temporaryRoot, "patchboard");
+    try {
+      fs.cpSync(baselineWorkspace, workspaceRoot, { recursive: true });
+      const formPath = path.join(workspaceRoot, "public/components/issueForm.js");
+      const baselineForm = fs.readFileSync(formPath, "utf8");
+      fs.writeFileSync(formPath, baselineForm.replace('<div class="form-field"><label for="issue-status">Status</label>', '<p>Workflow: todo, in progress, review, done.</p><div class="form-field"><label for="issue-status">Status</label>'));
+      const unrelatedGuidance = await runHiddenAcceptance({ workspaceRoot, acceptanceTestPath });
+      expect(unrelatedGuidance.passed).toBe(false);
+
+      const filteredForm = baselineForm.replace(
+        "${['todo', 'in_progress', 'review', 'done'].map((value) => `<option value=\"${value}\"${value === status ? ' selected' : ''}>${statusLabel(value)}</option>`).join('')}",
+        "${(() => { const allowed = { todo: ['in_progress'], in_progress: ['review', 'todo'], review: ['done', 'in_progress'], done: ['in_progress'] }; return [status, ...(allowed[status] || [])].map((value) => `<option value=\"${value}\"${value === status ? ' selected' : ''}>${statusLabel(value)}</option>`).join(''); })()}"
+      );
+      expect(filteredForm).not.toBe(baselineForm);
+      fs.writeFileSync(formPath, filteredForm);
+      const servicePath = path.join(workspaceRoot, "src/services/issueService.js");
+      const service = fs.readFileSync(servicePath, "utf8");
+      const guard = [
+        '    const allowedTransitions = { todo: ["in_progress"], in_progress: ["review", "todo"], review: ["done", "in_progress"], done: ["in_progress"] };',
+        '    if (Object.hasOwn(input || {}, "status") && input.status !== current.status && !(allowedTransitions[current.status] || []).includes(input.status)) {',
+        '      const allowed = allowedTransitions[current.status] || [];',
+        '      throw new ServiceError("Status transition is not allowed. Allowed: " + allowed.join(", "), "VALIDATION_ERROR");',
+        '    }',
+      ].join("\n");
+      fs.writeFileSync(servicePath, service.replace("    const validation = validateUpdateIssue(input, { projectIds: data.projects.map((project) => project.id) });", `${guard}    const validation = validateUpdateIssue(input, { projectIds: data.projects.map((project) => project.id) });`));
+      const filtered = await runHiddenAcceptance({ workspaceRoot, acceptanceTestPath });
+      if (!filtered.passed) throw new Error(JSON.stringify({ failureReason: filtered.failureReason, stdoutTail: filtered.stdoutTail, stderrTail: filtered.stderrTail }));
+    } finally {
+      fs.rmSync(temporaryRoot, { recursive: true, force: true });
+    }
+  }, 120000);
 
   it("runs a scripted T01 agent, hidden acceptance, and public regression", async () => {
     const result = await runCodingEvalSuite({
@@ -124,6 +162,19 @@ describe("coding agent evaluation harness", () => {
       .rejects.toMatchObject({ code: "INCOMPLETE_SCRIPTED_PROVIDERS" });
     await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], trials: 2, mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: { trials: [createSingleShotProvider()] } } } }))
       .rejects.toMatchObject({ code: "INCOMPLETE_SCRIPTED_PROVIDERS" });
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: [null] } } }))
+      .rejects.toMatchObject({ code: "INCOMPLETE_SCRIPTED_PROVIDERS" });
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], mode: "scripted", modelClient: {} }))
+      .rejects.toThrow(/modelClient must implement completeTurn/);
+  }, 120000);
+
+  it("pins full-repair to host verification and validates receipts against the final patch", async () => {
+    const report = await runAblationSuite({ projectRoot, config: { projectRoot, verificationProfiles: [{ id: "full", command: process.execPath, args: ["-e", "process.exit(1)"] }] }, taskIds: ["T01"], arms: ["full-repair"], mode: "scripted" });
+    expect(report.byArm["full-repair"].results[0].publicPassed).toBe(true);
+    const receipt = { passed: true, profileId: "full", patchHash: "final-hash", baseCommit: "base" };
+    expect(isVerificationReceiptValid(receipt, { patchHash: "final-hash", baseCommit: "base" })).toBe(true);
+    expect(isVerificationReceiptValid(receipt, { patchHash: "other-hash", baseCommit: "base" })).toBe(false);
+    expect(isVerificationReceiptValid({ ...receipt, profileId: "unit" }, { patchHash: "final-hash", baseCommit: "base" })).toBe(false);
   }, 120000);
 
   it("rejects cross-task memory for ablation runs and CLI invocation", async () => {
@@ -160,6 +211,24 @@ describe("coding agent evaluation harness", () => {
     const timed = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], mode: "scripted", scriptedProvidersByArmAndTask: { "single-shot": { T01: jsonFallbackProvider } }, budgets: { maxDurationMs: 0 } });
     expect(timed.byArm["single-shot"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED", usage: { toolCalls: 0 } });
   }, 180000);
+
+  it("honors zero turn and wall-clock budgets and detects slow no-tool responses", async () => {
+    let calls = 0;
+    const noTools = { model: "budget-test", async completeTurn() { calls += 1; return { finishReason: "stop", assistantMessage: { content: "No edits." } }; } };
+    const zeroTurns = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], scriptedProvidersByArmAndTask: { "single-shot": { T01: noTools } }, budgets: { maxTurns: 0 } });
+    expect(calls).toBe(0);
+    expect(zeroTurns.byArm["single-shot"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED" });
+    const zeroDuration = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], scriptedProvidersByArmAndTask: { "search-edit": { T01: noTools } }, budgets: { maxDurationMs: 0 } });
+    expect(calls).toBe(0);
+    expect(zeroDuration.byArm["search-edit"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED" });
+
+    const slow = { model: "slow-no-tools", async completeTurn(request) { calls += 1; expect(request.timeoutMs).toBeGreaterThan(0); await new Promise((resolve) => setTimeout(resolve, 20)); return { finishReason: "stop", assistantMessage: { content: "No tools." } }; } };
+    const timed = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], scriptedProvidersByArmAndTask: { "search-edit": { T01: slow } }, budgets: { maxDurationMs: 1 } });
+    expect(timed.byArm["search-edit"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED" });
+    const slowSingle = { model: "slow-single-no-tools", async completeTurn(request) { calls += 1; expect(request.timeoutMs).toBeGreaterThan(0); await new Promise((resolve) => setTimeout(resolve, 20)); return { finishReason: "stop", assistantMessage: { content: "No tools." } }; } };
+    const timedSingle = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], scriptedProvidersByArmAndTask: { "single-shot": { T01: slowSingle } }, budgets: { maxDurationMs: 1 } });
+    expect(timedSingle.byArm["single-shot"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED" });
+  }, 120000);
 
   it("counts durable SCOPE_DENIED tool completion payloads", () => {
     const { readScopeViolations } = require("./codingEvalRunner");
@@ -202,7 +271,7 @@ describe("coding agent evaluation harness", () => {
       expect(reports.status).toBe(200);
       expect(reports.body.reports.map((report) => report.createdAt)).toEqual(["new", "old"]);
       expect(reports.body.reports[0]).toMatchObject({ fileName: "eval-newest.json", runner: "codingEvalRunner", mode: "scripted", metrics: { taskCount: 1 } });
-      expect(reports.body.reports[0].results[0]).toEqual({ taskId: "T01", passed: true, turns: 2 });
+      expect(reports.body.reports[0].results[0]).toEqual({ taskId: "T01", id: "T01", passed: true, turns: 2 });
       expect(reports.body.latest).toEqual(reports.body.reports[0]);
       expect(JSON.stringify(reports.body)).not.toContain("route-test-key");
       expect(JSON.stringify(reports.body)).not.toContain("synthetic-hidden-credential");
@@ -214,6 +283,42 @@ describe("coding agent evaluation harness", () => {
       fs.rmSync(harness.projectRoot, { recursive: true, force: true });
     }
   });
+
+  it("projects serialized producer reports safely for standalone and ablation outputs", async () => {
+    const harness = await createAiApiHarness();
+    try {
+      const standalone = await runCodingEvalSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], mode: "scripted", scriptedProvidersByTask: { T01: createScriptedProvider(t01Turns(), { model: "standalone-producer" }) } });
+      standalone.model = "route-test-key";
+      standalone.results[0] = { ...standalone.results[0], stdout: "route-test-key diagnostic", stderr: "secret stderr", verificationReceipt: { passed: true }, usage: { turns: 3, toolCalls: 4, totalTokens: 123, cachedTokens: 23, cacheHitPct: 0.2 }, durationMs: 456, publicRegression: { passed: true, stdoutTail: "private" }, hiddenAcceptance: { passed: true, stderrTail: "private" } };
+
+      const ablation = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], mode: "scripted" });
+      ablation.model = "route-test-key";
+      const searchResults = ablation.byArm["search-edit"].results;
+      searchResults[0] = { ...searchResults[0], id: "T01", taskId: "T01", stdout: "route-test-key diagnostic", stderr: "private", verificationReceipt: { passed: true }, usage: { turns: 5, toolCalls: 6, totalTokens: 789, cachedTokens: 89, cacheHitPct: 0.4 }, durationMs: 987, publicRegression: { passed: true, stdoutTail: "private" }, hiddenAcceptance: { passed: true, stderrTail: "private" } };
+      ablation.byArm["rogue-arm"] = { metrics: { taskCount: 1 }, results: [{ taskId: "SECRET", status: { arbitrary: true } }] };
+      ablation.comparison.push({ arm: "rogue-arm", metrics: { taskCount: 100 } });
+      ablation.matrix[0].arms["rogue-arm"] = { passed: true, status: { arbitrary: true } };
+
+      const directory = path.join(harness.projectRoot, ".ai-runs");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "eval-standalone.json"), JSON.stringify(standalone));
+      fs.writeFileSync(path.join(directory, "eval-ablation.json"), JSON.stringify(ablation));
+      const response = await harness.request("/api/ai/eval/reports");
+      expect(response.body.reports).toHaveLength(2);
+      const projectedStandalone = response.body.reports.find((report) => report.runner === "codingEvalRunner");
+      const projectedAblation = response.body.reports.find((report) => report.runner === "ablationRunner");
+      expect(projectedStandalone.results[0]).toMatchObject({ taskId: "T01", id: "T01", turns: 3, toolCalls: 4, tokens: 123, cachedTokens: 23, cacheHitPct: 0.2, durationMs: 456, latencyMs: 456, publicPassed: true, hiddenPassed: true, accepted: true });
+      expect(projectedAblation.byArm["search-edit"].results[0]).toMatchObject({ taskId: "T01", id: "T01", turns: 5, toolCalls: 6, tokens: 789, cachedTokens: 89, cacheHitPct: 0.4, durationMs: 987, latencyMs: 987, publicPassed: true, hiddenPassed: true, accepted: true });
+      expect(projectedAblation.byArm["rogue-arm"]).toBeUndefined();
+      expect(projectedAblation.comparison.some((row) => row.arm === "rogue-arm")).toBe(false);
+      expect(projectedAblation.matrix[0].arms["rogue-arm"]).toBeUndefined();
+      const serialized = JSON.stringify(response.body);
+      for (const privateValue of ["route-test-key", "secret stderr", "private", "verificationReceipt", "stdout", "stderr"]) expect(serialized).not.toContain(privateValue);
+    } finally {
+      await harness.close();
+      fs.rmSync(harness.projectRoot, { recursive: true, force: true });
+    }
+  }, 240000);
 
   it("aggregates pass, repair, failure, latency, and token metrics", () => {
     const metrics = aggregateEvalMetrics({

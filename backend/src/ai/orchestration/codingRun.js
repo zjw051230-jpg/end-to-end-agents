@@ -145,13 +145,6 @@ function createCodingRunExecutor({
         recordLesson(failed.status, failed.errorCode);
         return failed;
       }
-      const handoff = exploreCollector.buildHandoffDigest({ validateFile: (entry) => {
-        try {
-          const checked = assertPathInWorkspace({ workspaceRoot, relativePath: entry.relativePath, mode: "read", policy });
-          return computeContentHash(fs.readFileSync(checked.absolutePath, "utf8")) === entry.contentHash;
-        } catch { return false; }
-      } });
-
       let plan = parseAgentPlan(exploration.content, request.requirement);
       writeArtifact("plan.json", plan);
       emit("plan.created", { plan });
@@ -166,6 +159,13 @@ function createCodingRunExecutor({
         }
       }
       if (signal?.aborted) return { status: "cancelled" };
+
+      const handoff = exploreCollector.buildHandoffDigest({ validateFile: (entry) => {
+        try {
+          const checked = assertPathInWorkspace({ workspaceRoot, relativePath: entry.relativePath, mode: "read", policy });
+          return computeContentHash(fs.readFileSync(checked.absolutePath, "utf8")) === entry.contentHash;
+        } catch { return false; }
+      } });
 
       let patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
       loopDetector.recordPatchHash(patchState.patchHash);

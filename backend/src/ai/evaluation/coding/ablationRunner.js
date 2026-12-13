@@ -43,6 +43,9 @@ async function runAblationSuite({
 
   const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
   const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
+  runtimeConfig.verificationProfiles = undefined;
+  if (mode === "scripted" && modelClient && typeof modelClient.completeTurn !== "function") throw new TypeError("modelClient must implement completeTurn");
+  if (mode === "scripted" && trials > 1 && modelClient && !modelClient.createFresh && !modelClient.forTrial) throw new TypeError("Multi-trial scripted modelClient requires createFresh() or forTrial() to provide fresh state");
   const suiteModelClient = modelClient || (mode === "live" ? createModelClient({ config: runtimeConfig }) : undefined);
   const tasks = getCodingEvalTasks(taskIds);
   if (mode === "scripted") validateScriptedProviders({ arms, tasks, trials, scriptedProvidersByArmAndTask, modelClient });
@@ -93,7 +96,9 @@ async function runAblationSuite({
             });
             result.internalStatus = result.status;
             result.internalVerified = result.verified === true;
-            result.receiptValid = result.latestVerificationReceipt?.passed === true;
+            const finalPatch = result.patchState || result.finalPatch || { patchHash: result.patchSummary?.patchHash, baseCommit: result.baseCommit };
+            const receipt = result.latestVerificationReceipt;
+            result.receiptValid = isVerificationReceiptValid(receipt, finalPatch);
             result.publicPassed = result.publicRegression?.passed === true;
             result.hiddenPassed = result.hiddenAcceptance?.passed === true;
             result.verified = result.publicPassed;
@@ -101,6 +106,9 @@ async function runAblationSuite({
             result.passed = result.publicPassed && result.hiddenPassed;
             result.status = result.passed ? "verified" : result.internalVerified ? "evaluated" : "failed";
           } else {
+            const trialModelClient = mode === "scripted" && modelClient
+              ? (modelClient.forTrial ? modelClient.forTrial({ arm, taskId: task.id, trial: trialIndex + 1 }) : modelClient.createFresh ? modelClient.createFresh() : modelClient)
+              : suiteModelClient;
             result = await runSimpleArmTrial({
               arm,
               task,
@@ -108,7 +116,7 @@ async function runAblationSuite({
               projectRoot: resolvedProjectRoot,
               config: runtimeConfig,
               workspaceManager: sharedWorkspaceManager,
-              modelClient: suiteModelClient,
+              modelClient: trialModelClient,
               scriptedProvider,
               mode,
               budgets: { ...effectiveBudgets, ...(task.budgets || {}), ...(budgets || {}) },
@@ -275,20 +283,31 @@ async function runSimpleArmTrial({ arm, task, trialIndex, projectRoot, config, w
 async function runSingleShot({ task, workspaceRoot, baseCommit, policy, profiles, modelClient, budgets }) {
   const runtime = createToolRuntime({ workspaceRoot, baseCommit, policy, profiles, mode: "coding" });
   const context = buildSingleShotContext({ task, workspaceRoot, policy });
-  const budget = createRunBudget({ ...budgets, maxTurns: 1, maxExploreTurns: 0, maxRepairRounds: 0 });
+  const budget = createRunBudget({ ...budgets, maxTurns: cappedLimit(budgets.maxTurns, 1), maxExploreTurns: 0, maxRepairRounds: 0 });
   const usage = emptyUsage();
   let scopeViolations = 0;
   let budgetError = null;
+  const initialBudget = budget.check("coding");
+  if (!initialBudget.ok) return { status: "failed", errorCode: "BUDGET_EXHAUSTED", error: initialBudget.reason, usage, scopeViolations, repairRounds: 0 };
   budget.recordTurn("coding");
   const turnStartedAt = Date.now();
-  const turn = await modelClient.completeTurn({
+  const remainingMs = Math.max(0, budget.limits.maxDurationMs - budget.snapshot().elapsedMs);
+  if (remainingMs <= 0) return { status: "failed", errorCode: "BUDGET_EXHAUSTED", error: `Run duration exceeded ${budget.limits.maxDurationMs} ms`, usage, scopeViolations, repairRounds: 0 };
+  let turn;
+  try { turn = await modelClient.completeTurn({
     messages: [
       { role: "system", content: "You are a coding agent working in an isolated Patchboard workspace. Make the requested change in this one turn. Use only the supplied edit_file and create_file tools. Do not request verification or exploration." },
       { role: "user", content: context },
     ],
     tools: TOOL_SCHEMAS.coding.filter((tool) => SINGLE_SHOT_TOOLS.includes(tool.function.name)),
     toolChoice: "auto",
-  });
+    timeoutMs: remainingMs,
+    signal: timeoutSignal(remainingMs),
+  }); } catch (error) {
+    if (budget.snapshot().elapsedMs >= budget.limits.maxDurationMs || isTimeoutError(error)) return { status: "failed", errorCode: "BUDGET_EXHAUSTED", error: `Run duration exceeded ${budget.limits.maxDurationMs} ms`, usage, scopeViolations, repairRounds: 0 };
+    throw error;
+  }
+  if (budget.snapshot().elapsedMs >= budget.limits.maxDurationMs) return { status: "failed", errorCode: "BUDGET_EXHAUSTED", error: `Run duration exceeded ${budget.limits.maxDurationMs} ms`, usage: { ...usage, turns: 1 }, scopeViolations, repairRounds: 0 };
   usage.turns = 1;
   usage.latencyMs = numeric(turn?.latencyMs ?? turn?.usage?.latencyMs, Date.now() - turnStartedAt);
   addUsage(usage, turn?.usage);
@@ -340,16 +359,26 @@ async function runSearchEdit({ task, workspaceRoot, baseCommit, policy, profiles
   }];
   let scopeViolations = 0;
   let finished = false;
-  let budgetError = null;
+  const initialBudget = budget.check("coding");
+  let budgetError = initialBudget.ok ? null : { code: "BUDGET_EXHAUSTED", reason: initialBudget.reason };
 
   while (budget.check("coding").ok) {
     budget.recordTurn("coding");
     const turnStartedAt = Date.now();
-    const turn = await modelClient.completeTurn({
+    const remainingMs = Math.max(0, budget.limits.maxDurationMs - budget.snapshot().elapsedMs);
+    if (remainingMs <= 0) { budgetError = { code: "BUDGET_EXHAUSTED", reason: `Run duration exceeded ${budget.limits.maxDurationMs} ms` }; break; }
+    let turn;
+    try { turn = await modelClient.completeTurn({
       messages: [{ role: "system", content: "You are a bounded repository editing agent. Use only the tools in this request; run_verification is unavailable." }, ...messages],
       tools: allowedSchemas,
       toolChoice: "auto",
-    });
+      timeoutMs: remainingMs,
+      signal: timeoutSignal(remainingMs),
+    }); } catch (error) {
+      if (budget.snapshot().elapsedMs >= budget.limits.maxDurationMs || isTimeoutError(error)) { budgetError = { code: "BUDGET_EXHAUSTED", reason: `Run duration exceeded ${budget.limits.maxDurationMs} ms` }; break; }
+      throw error;
+    }
+    if (budget.snapshot().elapsedMs >= budget.limits.maxDurationMs) { budgetError = { code: "BUDGET_EXHAUSTED", reason: `Run duration exceeded ${budget.limits.maxDurationMs} ms` }; break; }
     usage.turns += 1;
     usage.latencyMs += numeric(turn?.latencyMs ?? turn?.usage?.latencyMs, Date.now() - turnStartedAt);
     addUsage(usage, turn?.usage);
@@ -463,9 +492,18 @@ function resolveArmModelClient({ mode, modelClient, scriptedProvider, task, conf
 }
 
 function validateScriptedProviders({ arms, tasks, trials, scriptedProvidersByArmAndTask, modelClient }) {
-  if (modelClient) return;
   for (const arm of arms) for (const task of tasks) for (let trialIndex = 0; trialIndex < trials; trialIndex += 1) {
     const provider = resolveArmScriptedProvider({ scriptedProvidersByArmAndTask, arm, taskId: task.id, trialIndex, trials });
+    if (modelClient) {
+      if (typeof modelClient.completeTurn !== "function") throw new TypeError("modelClient must implement completeTurn");
+      if (provider !== undefined && !isValidScriptedProvider(provider)) throw new TypeError(`Invalid scripted provider for ${arm}/${task.id}/trial-${trialIndex + 1}`);
+      continue;
+    }
+    if (trials > 1 && Array.isArray(provider) && provider.some((turn) => typeof turn === "function" || (turn && typeof turn === "object" && typeof turn.completeTurn !== "function"))) {
+      const error = new TypeError(`Multi-trial scripted turn arrays must be supplied separately for each trial: ${arm}/${task.id}`);
+      error.code = "INCOMPLETE_SCRIPTED_PROVIDERS";
+      throw error;
+    }
     if (provider === undefined && task.id === "T01" && !hasArmProviderEntry(scriptedProvidersByArmAndTask, arm, task.id)) continue;
     if (isValidScriptedProvider(provider)) continue;
     const error = new TypeError(`Missing valid scripted provider for ${arm}/${task.id}/trial-${trialIndex + 1}`);
@@ -479,7 +517,16 @@ function hasArmProviderEntry(source = {}, arm, taskId) {
 }
 
 function isValidScriptedProvider(provider) {
-  return (typeof provider?.completeTurn === "function") || (Array.isArray(provider) && provider.length > 0);
+  return (typeof provider?.completeTurn === "function") || (Array.isArray(provider) && provider.length > 0 && provider.every((turn) => typeof turn === "function" || (turn && typeof turn === "object" && !Array.isArray(turn))));
+}
+
+function cappedLimit(value, armCap) { return Number.isFinite(value) ? Math.min(value, armCap) : armCap; }
+function timeoutSignal(timeoutMs) { return typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined; }
+function isTimeoutError(error) { return error?.name === "AbortError" || error?.name === "TimeoutError" || error?.code === "ETIMEDOUT"; }
+function isVerificationReceiptValid(receipt, finalPatch) {
+  return Boolean(receipt && receipt.passed === true && receipt.profileId === "full"
+    && typeof finalPatch?.patchHash === "string" && receipt.patchHash === finalPatch.patchHash
+    && (receipt.baseCommit == null || receipt.baseCommit === finalPatch.baseCommit));
 }
 
 function defaultArmT01Turns(arm) {
@@ -531,13 +578,15 @@ function resolveArmScriptedProvider({ scriptedProvidersByArmAndTask, arm, taskId
   const explicitTrials = Boolean(value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.trials));
   if (explicitTrials) {
     if (value.trials.length !== trials) return undefined;
-    return value.trials[trialIndex];
+    value = value.trials[trialIndex];
+    return typeof value === "function" ? value({ arm, taskId, trial: trialIndex + 1 }) : value;
   }
   if (Array.isArray(value) && value.length === trials && value.every((item) => Array.isArray(item) || typeof item?.completeTurn === "function")) {
-    return value[trialIndex];
+    value = value[trialIndex];
+    return typeof value === "function" ? value({ arm, taskId, trial: trialIndex + 1 }) : value;
   }
   if (Array.isArray(value) && value.length > 0 && value.every((item) => Array.isArray(item) || typeof item?.completeTurn === "function")) return undefined;
-  return value;
+  return typeof value === "function" ? value({ arm, taskId, trial: trialIndex + 1 }) : value;
 }
 
 function summarizeMatrixTrials(results) {
@@ -637,4 +686,4 @@ function redact(value, secrets) {
 
 const STOP_WORDS = new Set(["the", "and", "with", "from", "that", "this", "into", "when", "where", "must", "should", "support", "issue", "issues", "patchboard", "existing", "while", "update", "add"]);
 
-module.exports = { ABLATION_ARMS, runAblationSuite };
+module.exports = { ABLATION_ARMS, runAblationSuite, isVerificationReceiptValid };

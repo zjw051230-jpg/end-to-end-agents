@@ -40,6 +40,7 @@ async function runCodingEvalSuite({
   if (arm !== "full-repair") throw new TypeError('arm must be "full-repair" for runCodingEvalSuite');
   const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
   const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
+  runtimeConfig.verificationProfiles = undefined;
   const tasks = getCodingEvalTasks(taskIds);
   const lessonMemoryStore = memoryEnabled === true ? createLessonMemoryStore({ memoryDir: path.join(resolvedProjectRoot, ".ai-runs", "memory") }) : undefined;
   const startedAt = new Date().toISOString();

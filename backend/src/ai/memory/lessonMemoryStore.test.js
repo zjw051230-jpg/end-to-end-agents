@@ -68,6 +68,22 @@ describe("distilled lesson memory", () => {
     expect(store.retrieveRelevantLessons({ targetId: "demo-repo", scopeKey: scopeB, query: "same basename parser" }).lessons.map((item) => item.runId)).toEqual(["b"]);
   });
 
+  it("never retrieves scoped external lessons without the exact scope key", () => {
+    const memoryDir = tempDir();
+    const store = createLessonMemoryStore({ memoryDir });
+    store.distillRunLesson({ runId: "a", targetId: "shared-name", scopeKey: "external_repo:a", requirement: "shared parser search", status: "verified" });
+    store.distillRunLesson({ runId: "b", targetId: "shared-name", scopeKey: "external_repo:b", requirement: "shared parser search", status: "verified" });
+    expect(store.retrieveRelevantLessons({ targetId: "shared-name", query: "shared parser" }).lessons).toHaveLength(0);
+  });
+
+  it("round-trips lessons when a requirement contains an overlong identifier", () => {
+    const memoryDir = tempDir();
+    const store = createLessonMemoryStore({ memoryDir });
+    const identifier = `long${"x".repeat(110)}`;
+    store.distillRunLesson({ runId: "long-keyword", targetId: "patchboard", requirement: `Repair ${identifier} parser`, status: "verified" });
+    expect(store.retrieveRelevantLessons({ targetId: "patchboard", query: "parser" }).lessons.map((lesson) => lesson.runId)).toEqual(["long-keyword"]);
+  });
+
   it("persists only fixed safe failure text and filtered paths for raw exceptions", () => {
     const memoryDir = tempDir();
     const store = createLessonMemoryStore({ memoryDir });

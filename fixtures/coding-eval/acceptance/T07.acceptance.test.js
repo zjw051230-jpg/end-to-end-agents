@@ -64,14 +64,22 @@ test("illegal transitions return validation errors without changing stored statu
   assert.equal(app.store.read().issues.find((item) => item.id === completed.id).status, "done");
 });
 
-test("the issue form renders the workflow status choices", () => {
+test("status selectors enforce the task manifest transition table", () => {
   const issueForm = require(path.join(workspaceRoot, "public/components/issueForm.js"));
-  const html = issueForm.renderIssueForm([], { status: "todo" });
-  assert.match(html, /<form[\s\S]*<\/form>/i);
-  const options = [...html.matchAll(/<option\b[^>]*value=[\"']([^\"']+)[\"'][^>]*>/gi)].map((match) => match[1]);
-  const filteredTransitions = options.includes("todo") && options.includes("in_progress") && options.includes("archived") && !options.includes("done");
-  const visibleText = html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").toLocaleLowerCase("en");
-  const guidance = /todo/.test(visibleText) && /in_progress|in progress/.test(visibleText) && /archived/.test(visibleText)
-    && /allowed|next|transition|workflow/.test(visibleText);
-  assert.ok(filteredTransitions || guidance, "todo form must filter its allowed next statuses or explain the allowed workflow transitions");
+  const transitions = {
+    todo: ["in_progress"],
+    in_progress: ["review", "todo"],
+    review: ["done", "in_progress"],
+    done: ["in_progress"],
+  };
+  for (const [current, next] of Object.entries(transitions)) {
+    const html = issueForm.renderIssueForm([], { status: current });
+    const select = html.match(/<select\b[^>]*id=["']issue-status["'][^>]*>[\s\S]*?<\/select>/i)?.[0];
+    assert.ok(select, `${current} form must render a status selector`);
+    const enabled = [...select.matchAll(/<option\b([^>]*)value=[\"']([^\"']+)[\"'][^>]*>/gi)]
+      .filter((match) => !/\bdisabled\b/i.test(match[1])).map((match) => match[2]);
+    const allowed = new Set([current, ...next]);
+    assert.ok(next.every((status) => enabled.includes(status)), `${current} must allow ${next.join(", ")}`);
+    assert.ok(enabled.every((status) => allowed.has(status)), `${current} must not expose illegal options: ${JSON.stringify(enabled)}`);
+  }
 });
