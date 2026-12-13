@@ -1,0 +1,159 @@
+{
+  "projects": [
+    {
+      "id": "proj-core",
+      "name": "Core Platform",
+      "description": "Shared APIs, identity, and the foundations used by every product team.",
+      "color": "#5967d8",
+      "createdAt": "2026-01-12T09:00:00.000Z"
+    },
+    {
+      "id": "proj-web",
+      "name": "Customer Web",
+      "description": "The customer dashboard and the account experience across devices.",
+      "color": "#168b72",
+      "createdAt": "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "id": "proj-ops",
+      "name": "Operations",
+      "description": "Internal tooling, release health, and dependable on-call workflows.",
+      "color": "#d17b38",
+      "createdAt": "2026-01-18T09:00:00.000Z"
+    }
+  ],
+  "issues": [
+    {
+      "id": "iss-1001",
+      "projectId": "proj-core",
+      "title": "Add request IDs to service logs",
+      "description": "Propagate the inbound request identifier through API and worker logs so support can trace a report end to end.",
+      "status": "in_progress",
+      "assignee": "Maya Chen",
+      "labels": ["observability", "backend"],
+      "archived": false,
+      "createdAt": "2026-02-02T10:30:00.000Z",
+      "updatedAt": "2026-02-10T14:10:00.000Z"
+    },
+    {
+      "id": "iss-1002",
+      "projectId": "proj-core",
+      "title": "Document token refresh behavior",
+      "description": "Clarify refresh-token rotation and the expected response when a session has expired.",
+      "status": "review",
+      "assignee": "Ravi Patel",
+      "labels": ["docs", "identity"],
+      "archived": false,
+      "createdAt": "2026-02-04T08:15:00.000Z",
+      "updatedAt": "2026-02-12T16:45:00.000Z"
+    },
+    {
+      "id": "iss-1003",
+      "projectId": "proj-core",
+      "title": "Remove legacy webhook retry flag",
+      "description": "The replacement retry policy has been running safely for two release cycles.",
+      "status": "done",
+      "assignee": "Noah Williams",
+      "labels": ["cleanup"],
+      "archived": true,
+      "createdAt": "2026-01-21T11:00:00.000Z",
+      "updatedAt": "2026-02-03T13:20:00.000Z"
+    },
+    {
+      "id": "iss-1004",
+      "projectId": "proj-core",
+      "title": "Expose health details for workers",
+      "description": "Include queue lag and the last successful job timestamp in the internal health summary.",
+      "status": "todo",
+      "assignee": "",
+      "labels": ["operations"],
+      "archived": false,
+      "createdAt": "2026-02-13T09:30:00.000Z",
+      "updatedAt": "2026-02-13T09:30:00.000Z"
+    },
+    {
+      "id": "iss-2001",
+      "projectId": "proj-web",
+      "title": "Keep dashboard filters in the URL",
+      "description": "Shareable links should preserve the selected team, date range, and open-only filter.",
+      "status": "in_progress",
+      "assignee": "Ava Thompson",
+      "labels": ["dashboard", "ux"],
+      "archived": false,
+      "createdAt": "2026-02-01T12:10:00.000Z",
+      "updatedAt": "2026-02-11T17:00:00.000Z"
+    },
+    {
+      "id": "iss-2002",
+      "projectId": "proj-web",
+      "title": "Show helpful empty state for new teams",
+      "description": "Explain how to invite colleagues when a workspace has no activity yet.",
+      "status": "todo",
+      "assignee": "Elena Garcia",
+      "labels": ["onboarding", "design"],
+      "archived": false,
+      "createdAt": "2026-02-06T15:20:00.000Z",
+      "updatedAt": "2026-02-06T15:20:00.000Z"
+    },
+    {
+      "id": "iss-2003",
+      "projectId": "proj-web",
+      "title": "Align account menu spacing",
+      "description": "Bring the menu spacing in line with the updated navigation specification.",
+      "status": "review",
+      "assignee": "Ava Thompson",
+      "labels": ["polish", "navigation"],
+      "archived": false,
+      "createdAt": "2026-02-08T10:00:00.000Z",
+      "updatedAt": "2026-02-14T10:00:00.000Z"
+    },
+    {
+      "id": "iss-2004",
+      "projectId": "proj-web",
+      "title": "Retire the compact profile card",
+      "description": "Remove the old card after the new account overview shipped to all workspaces.",
+      "status": "done",
+      "assignee": "Elena Garcia",
+      "labels": ["cleanup"],
+      "archived": true,
+      "createdAt": "2026-01-26T09:40:00.000Z",
+      "updatedAt": "2026-02-05T12:00:00.000Z"
+    },
+    {
+      "id": "iss-3001",
+      "projectId": "proj-ops",
+      "title": "Add release checklist for database changes",
+      "description": "Capture the backup, rollout, and rollback steps used during a schema release.",
+      "status": "todo",
+      "assignee": "Liam Brooks",
+      "labels": ["release", "database"],
+      "archived": false,
+      "createdAt": "2026-02-07T08:00:00.000Z",
+      "updatedAt": "2026-02-07T08:00:00.000Z"
+    },
+    {
+      "id": "iss-3002",
+      "projectId": "proj-ops",
+      "title": "Review overnight alert thresholds",
+      "description": "Use the last month of incident notes to reduce noisy non-actionable alerts.",
+      "status": "in_progress",
+      "assignee": "Sofia Kim",
+      "labels": ["on-call", "alerts"],
+      "archived": false,
+      "createdAt": "2026-02-09T18:25:00.000Z",
+      "updatedAt": "2026-02-13T19:05:00.000Z"
+    },
+    {
+      "id": "iss-3003",
+      "projectId": "proj-ops",
+      "title": "Publish the staging access guide",
+      "description": "Bring the developer access notes together and include the current approval path.",
+      "status": "done",
+      "assignee": "Liam Brooks",
+      "labels": ["docs", "access"],
+      "archived": false,
+      "createdAt": "2026-01-30T13:45:00.000Z",
+      "updatedAt": "2026-02-08T09:20:00.000Z"
+    }
+  ]
+}

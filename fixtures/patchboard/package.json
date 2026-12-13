@@ -1,0 +1,13 @@
+{
+  "name": "patchboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A zero-dependency team issue tracker fixture",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/**/*.test.js",
+    "test:unit": "node --test tests/domain/*.test.js tests/services/*.test.js",
+    "test:api": "node --test tests/api/*.test.js",
+    "test:ui": "node --test tests/ui/*.test.js"
+  }
+}

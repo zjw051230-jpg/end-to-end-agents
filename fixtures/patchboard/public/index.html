@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f4f5f8">
+    <title>Patchboard · Team workboard</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <a class="brand" href="/" aria-label="Patchboard home">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span>patchboard</span>
+        </a>
+        <div class="workspace-switcher">
+          <span class="workspace-avatar">N</span>
+          <span class="workspace-copy"><strong>Northstar Studio</strong><small>Free workspace</small></span>
+          <span class="switcher-chevron" aria-hidden="true">⌄</span>
+        </div>
+        <nav class="primary-nav" aria-label="Main menu">
+          <a class="nav-link active" href="#issues"><span class="nav-icon">▦</span>Issues<span class="nav-count" id="issue-count">—</span></a>
+          <a class="nav-link" href="#projects"><span class="nav-icon">◇</span>Projects</a>
+          <a class="nav-link" href="#activity"><span class="nav-icon">◷</span>Activity</a>
+        </nav>
+        <div class="sidebar-section">
+          <div class="section-heading"><span>YOUR PROJECTS</span><button class="icon-button" aria-label="Add project" title="Add project">＋</button></div>
+          <div id="project-list" class="project-links" aria-live="polite"><span class="muted">Loading projects…</span></div>
+        </div>
+        <div class="sidebar-bottom">
+          <a class="help-link" href="#help"><span>?</span> Help center</a>
+          <button class="profile-button" type="button">
+            <span class="profile-avatar">MC</span>
+            <span class="profile-copy"><strong>Morgan Chen</strong><small>Product lead</small></span>
+            <span class="switcher-chevron" aria-hidden="true">•••</span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumbs"><span>Workspace</span><span class="crumb-divider">/</span><strong>Issues</strong></div>
+          <div class="topbar-actions">
+            <span class="shortcut-hint">⌘ K</span>
+            <button class="icon-button notification-button" aria-label="Notifications"><span aria-hidden="true">♧</span><i></i></button>
+            <button class="top-avatar" aria-label="Open profile">MC</button>
+          </div>
+        </header>
+
+        <section class="page-content" id="issues">
+          <div class="page-heading-row">
+            <div>
+              <div class="eyebrow">NORTHSTAR STUDIO <span>·</span> ALL PROJECTS</div>
+              <h1>Issues <span class="heading-period">.</span></h1>
+              <p class="page-subtitle">Keep your team moving, one issue at a time.</p>
+            </div>
+            <button id="new-issue-button" class="button button-primary" type="button"><span aria-hidden="true">＋</span> New issue</button>
+          </div>
+
+          <div class="summary-grid" aria-label="Issue overview">
+            <article class="summary-card"><span class="summary-label">Open issues</span><div class="summary-value" id="open-total">—</div><span class="summary-note"><span class="trend-dot"></span> Across all projects</span></article>
+            <article class="summary-card"><span class="summary-label">In progress</span><div class="summary-value" id="progress-total">—</div><span class="summary-note"><span class="summary-mini-icon">↗</span> Active this week</span></article>
+            <article class="summary-card"><span class="summary-label">In review</span><div class="summary-value" id="review-total">—</div><span class="summary-note"><span class="summary-mini-icon purple">◉</span> Ready for feedback</span></article>
+            <article class="summary-card"><span class="summary-label">Completed</span><div class="summary-value" id="done-total">—</div><span class="summary-note"><span class="summary-mini-icon green">✓</span> All time</span></article>
+          </div>
+
+          <section class="board-panel" aria-labelledby="board-title">
+            <div class="board-toolbar">
+              <div class="view-tabs" role="tablist" aria-label="Issue views">
+                <button class="view-tab active" type="button" role="tab" aria-selected="true">All issues <span id="visible-total">0</span></button>
+                <button class="view-tab" type="button" role="tab" aria-selected="false">Assigned to me</button>
+                <button class="view-tab" type="button" role="tab" aria-selected="false">Recently viewed</button>
+              </div>
+              <div id="issue-filters" class="filter-bar"></div>
+            </div>
+            <div class="table-heading"><h2 id="board-title">Recent issues</h2><span class="updated-label"><span class="live-dot"></span> Updated just now</span></div>
+            <div id="issue-list" class="issue-list" aria-live="polite"><div class="loading-state">Gathering your team's work…</div></div>
+            <div class="board-footer"><span id="result-summary">Showing issues</span><button class="text-button" id="archived-toggle" type="button">View archived <span>→</span></button></div>
+          </section>
+          <footer class="page-footer"><span>Made for thoughtful teams</span><span>Patchboard <span class="footer-dot">·</span> A calmer way to work</span></footer>
+        </section>
+      </main>
+    </div>
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
+    <script src="/components/filters.js"></script>
+    <script src="/components/issueList.js"></script>
+    <script src="/components/issueForm.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>
