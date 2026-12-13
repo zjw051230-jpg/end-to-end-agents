@@ -89,6 +89,7 @@ function App() {
         taskMode,
         applyChanges,
         runTests,
+        ...(taskMode === TASK_MODES.SOFTWARE_DELIVERY && config?.agentMode === "autonomous" ? { executionMode: "legacy" } : {}),
       });
       setTask(data.task);
       setWorkflowMessage("");

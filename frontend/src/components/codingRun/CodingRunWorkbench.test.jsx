@@ -213,6 +213,7 @@ describe("CodingRunWorkbench", () => {
       additions: 3,
       deletions: 1,
       checklist: { ready: true },
+      canCommit: true,
       remoteDisabled: true,
     } });
     approveRunGate.mockResolvedValue({ run: approvedRun });
@@ -255,5 +256,102 @@ describe("CodingRunWorkbench", () => {
       expect(cancelRun).toHaveBeenCalledWith("run-active", "Cancelled from the delivery workbench");
     });
     await waitFor(() => expect(within(screen.getByLabelText("Delivery actions")).getByText("Cancelled")).toBeTruthy());
+  });
+
+  test("does not offer commit after cancellation even when delivery was approved", async () => {
+    const run = createRun({ id: "cancelled-approved", status: "cancelled", approvals: { delivery: { patchHash: "hash-1" } }, patchSummary: { patchHash: "hash-1" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    render(<CodingRunWorkbench />);
+    await screen.findByText("Cancelled", { selector: "strong" });
+    expect(screen.queryByRole("button", { name: "Create Isolated Commit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve Delivery" })).toBeNull();
+  });
+
+  test("leaves target path blank and omits it from default autonomous submits", async () => {
+    submitAutonomousRun.mockResolvedValue({ run: createRun({ id: "default-target", status: "running" }) });
+    render(<CodingRunWorkbench config={{ repoPath: "/legacy/repository" }} />);
+    expect(screen.getByLabelText("Target repository").value).toBe("");
+    expect(screen.getByLabelText("Target repository").placeholder).toBe("Built-in Patchboard (default)");
+    fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "Use built in target" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start Autonomous Run" }));
+    await waitFor(() => expect(submitAutonomousRun).toHaveBeenCalledWith({ requirement: "Use built in target", requirePlanApproval: true, requireDeliveryApproval: true }));
+  });
+
+  test("closes the live stream on approval rejection", async () => {
+    const Source = MockEventSource();
+    vi.stubGlobal("EventSource", Source);
+    const run = createRun({ id: "rejected-live", status: "awaiting_delivery_approval" });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(Source.sources.length).toBe(1));
+    act(() => Source.sources[0].emit("approval.rejected", { seq: 1, type: "approval.rejected", payload: { gate: "delivery" } }));
+    expect(Source.sources[0].closed).toBe(true);
+    expect(await screen.findByText("Cancelled", { selector: "strong" })).toBeTruthy();
+  });
+
+  test("applies history events newer than the snapshot watermark before opening SSE", async () => {
+    const Source = MockEventSource();
+    vi.stubGlobal("EventSource", Source);
+    const run = createRun({ id: "watermark-run", status: "running", lastSeq: 3, patchSummary: { patchHash: "patch-9" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    fetchRunEvents.mockResolvedValue({ events: [
+      { seq: 4, type: "run.verified", payload: { patchSummary: { patchHash: "new-patch" }, verificationReceipt: { passed: true } } },
+      { seq: 5, type: "approval.requested", payload: { gate: "delivery", patchHash: "new-patch" } },
+    ] });
+    render(<CodingRunWorkbench />);
+    expect(await screen.findByText("Delivery approval needed")).toBeTruthy();
+    await waitFor(() => expect(Source.sources.length).toBe(1));
+    expect(Source.sources[0].url).toContain("afterSeq=5");
+    expect(screen.getByText("patch new-patc")).toBeTruthy();
+  });
+
+  test("does not open SSE when newer bootstrap history already finishes the run", async () => {
+    const Source = MockEventSource();
+    vi.stubGlobal("EventSource", Source);
+    const run = createRun({ id: "history-terminal", status: "running", lastSeq: 8 });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    fetchRunEvents.mockResolvedValue({ events: [
+      { seq: 9, type: "approval.requested", payload: { gate: "delivery", patchHash: "hash" } },
+      { seq: 10, type: "run.cancelled", payload: { reason: "cancelled from history" } },
+    ] });
+    render(<CodingRunWorkbench />);
+    expect(await screen.findByText("Cancelled", { selector: "strong" })).toBeTruthy();
+    expect(screen.getByText("Delivery approval requested")).toBeTruthy();
+    expect(Source.sources).toHaveLength(0);
+  });
+
+  test("ignores a commit response after switching to another run", async () => {
+    let resolveCommit;
+    const first = createRun({ id: "run-old", status: "verified", approvals: { delivery: { patchHash: "hash-old" } }, patchSummary: { patchHash: "hash-old" } });
+    const second = createRun({ id: "run-new", status: "failed", error: { message: "new run selected" } });
+    fetchTasks.mockResolvedValue({ tasks: [first, second] });
+    fetchTask.mockImplementation((id) => Promise.resolve({ task: id === "run-old" ? first : second }));
+    deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: "hash-old", checklist: { ready: true }, canCommit: true } });
+    deliveryCommit.mockImplementation(() => new Promise((resolve) => { resolveCommit = resolve; }));
+    render(<CodingRunWorkbench />);
+    fireEvent.click(await screen.findByRole("button", { name: "Create Isolated Commit" }));
+    fireEvent.click(screen.getByRole("button", { name: /run-new/ }));
+    await waitFor(() => expect(screen.getByLabelText("Delivery actions").textContent).toContain("Failed"));
+    await act(async () => resolveCommit({ task: createRun({ id: "run-old", status: "committed", delivery: { commitHash: "stale-commit" } }), delivery: { commitHash: "stale-commit" } }));
+    expect(screen.getByLabelText("Delivery actions").textContent).toContain("Failed");
+    expect(screen.getByLabelText("Delivery actions").textContent).not.toContain("stale-commit");
+  });
+
+  test("approves and commits a verified patch without a previous delivery approval", async () => {
+    const patchHash = "verified-patch-123";
+    const run = createRun({ id: "verified-unapproved", status: "verified", patchSummary: { patchHash } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: patchHash, checklist: { ready: true }, canCommit: true } });
+    approveRunGate.mockResolvedValue({ run: createRun({ ...run, approvals: { delivery: { patchHash } } }) });
+    render(<CodingRunWorkbench />);
+    fireEvent.click(await screen.findByRole("button", { name: "Approve Delivery" }));
+    await waitFor(() => expect(approveRunGate).toHaveBeenCalledWith("verified-unapproved", { gate: "delivery", decision: "approve", expectedPatchHash: patchHash }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create Isolated Commit" }));
+    await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("verified-unapproved"));
   });
 });

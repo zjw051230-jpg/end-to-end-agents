@@ -534,6 +534,23 @@ describe("App replay controls", () => {
     }
   });
 
+  test("routes a legacy workbench software delivery submission through the legacy executor", async () => {
+    axios.get.mockResolvedValue({ data: { ...configResponse, agentMode: "autonomous" } });
+    axios.post.mockResolvedValueOnce({ data: { task: createTask() } });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Legacy Workbench" }));
+    fireEvent.click(screen.getByRole("button", { name: "启动 AI 编排链路" }));
+    await waitFor(() => {
+      expect(axios.post).toHaveBeenLastCalledWith("/api/ai/tasks", {
+        requirement: "文章详情页新增字数统计，展示本文共多少字和预计阅读时间",
+        taskMode: "software_delivery",
+        applyChanges: false,
+        runTests: false,
+        executionMode: "legacy",
+      });
+    });
+  });
+
   test("switches the current product page by clicking delivery steps", async () => {
     render(<App />);
 

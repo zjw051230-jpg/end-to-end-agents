@@ -24,6 +24,7 @@ const CANCELABLE_STATUSES = new Set([
   "verified",
   "awaiting_delivery_approval",
 ]);
+const COMMIT_ELIGIBLE_STATUSES = new Set(["verified", "awaiting_delivery_approval"]);
 const EVENT_TYPES = [
   "run.created", "workspace.ready", "baseline.completed", "plan.created", "approval.requested",
   "approval.granted", "approval.rejected", "model.completed", "tool.started", "tool.completed",
@@ -226,7 +227,7 @@ function CodingRunWorkbench({ config }) {
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
-  const [targetPath, setTargetPath] = useState(config?.targetRepoPath || config?.repoPath || "");
+  const [targetPath, setTargetPath] = useState("");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [requireDeliveryApproval, setRequireDeliveryApproval] = useState(true);
   const [tab, setTab] = useState("plan");
@@ -240,10 +241,7 @@ function CodingRunWorkbench({ config }) {
   const selectedRunIdRef = useRef(null);
   const seenEventSeqRef = useRef(new Set());
   const lastEventSeqRef = useRef(0);
-
-  useEffect(() => {
-    if (!targetPath && (config?.targetRepoPath || config?.repoPath)) setTargetPath(config.targetRepoPath || config.repoPath);
-  }, [config, targetPath]);
+  const runGenerationRef = useRef(0);
 
   const updateRun = useCallback((incoming) => {
     const next = runFromResponse(incoming);
@@ -257,7 +255,6 @@ function CodingRunWorkbench({ config }) {
   }, []);
 
   const ingestEvent = useCallback((event, updateSnapshot = true) => {
-    if (!event || typeof event.type !== "string") return;
     const sequence = Number(event.seq);
     const key = Number.isFinite(sequence) ? String(sequence) : `${event.type}-${event.timestamp || "unknown"}`;
     if (seenEventSeqRef.current.has(key)) return;
@@ -312,10 +309,12 @@ function CodingRunWorkbench({ config }) {
     lastEventSeqRef.current = 0;
     setEvents([]);
 
+    const generation = runGenerationRef.current;
+    const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const refreshSnapshot = async () => {
       try {
         const response = await fetchTask(runId);
-        if (!disposed) {
+        if (isCurrent()) {
           const run = runFromResponse(response);
           if (run?.id === runId) updateRun(run);
           return run?.id === runId ? run : null;
@@ -332,6 +331,7 @@ function CodingRunWorkbench({ config }) {
       try {
         try {
           const eventResponse = await fetchRunEvents(runId, lastEventSeqRef.current);
+          if (!isCurrent()) return;
           const newEvents = Array.isArray(eventResponse?.events) ? eventResponse.events : [];
           newEvents.forEach(ingestEvent);
         } catch {
@@ -355,13 +355,18 @@ function CodingRunWorkbench({ config }) {
         fetchTask(runId).catch(() => null),
         fetchRunEvents(runId).catch(() => null),
       ]);
-      if (disposed) return;
+      if (!isCurrent()) return;
       const initialEvents = Array.isArray(eventResponse?.events) ? eventResponse.events : [];
-      initialEvents.forEach((event) => ingestEvent(event, false));
       const run = runFromResponse(snapshotResponse);
       if (run?.id === runId) {
         updateRun(run);
-        if (TERMINAL_STATUSES.has(run.status)) return;
+        const snapshotLastSeq = Number(run.lastSeq ?? snapshotResponse?.lastSeq) || 0;
+        lastEventSeqRef.current = snapshotLastSeq;
+        const orderedEvents = [...initialEvents].sort((left, right) => (Number(left.seq) || 0) - (Number(right.seq) || 0));
+        orderedEvents.forEach((event) => ingestEvent(event, Number(event.seq) > snapshotLastSeq));
+        if (TERMINAL_STATUSES.has(activeRunRef.current?.status)) return;
+      } else {
+        initialEvents.forEach((event) => ingestEvent(event, false));
       }
 
       if (typeof EventSourceImpl === "function") {
@@ -370,9 +375,10 @@ function CodingRunWorkbench({ config }) {
           const eventsUrl = `${getRunEventsUrl(runId)}${afterSeq ? `?afterSeq=${afterSeq}` : ""}`;
           source = new EventSourceImpl(eventsUrl);
           EVENT_TYPES.forEach((type) => source.addEventListener(type, (message) => {
+            if (!isCurrent()) return;
             const event = eventFromMessage(message);
             ingestEvent(event);
-            if (["run.committed", "run.pr_created", "run.stalled", "run.failed", "run.cancelled", "run.interrupted"].includes(event?.type)) {
+            if (["approval.rejected", "run.committed", "run.pr_created", "run.stalled", "run.failed", "run.cancelled", "run.interrupted"].includes(event?.type)) {
               source?.close?.();
             }
           }));
@@ -402,11 +408,13 @@ function CodingRunWorkbench({ config }) {
   useEffect(() => {
     const runId = activeRun?.id;
     if (!runId || !["verified", "awaiting_delivery_approval", "committed"].includes(activeRun.status)) return undefined;
-    let current = true;
+    let disposed = false;
+    const generation = runGenerationRef.current;
+    const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const loadPatchArtifact = () => Promise.resolve()
       .then(() => fetchArtifactContent(runId, "patch.diff"))
       .then((artifact) => {
-        if (!current) return;
+        if (!isCurrent()) return;
         const content = artifact?.content;
         setPatchText(typeof content === "string" ? content : content ? JSON.stringify(content, null, 2) : "");
       })
@@ -414,20 +422,20 @@ function CodingRunWorkbench({ config }) {
 
     deliveryPreview(runId)
       .then((response) => {
-        if (!current) return;
+        if (!isCurrent()) return;
         const preview = response?.delivery || null;
         setDelivery(preview);
         if (typeof preview?.patchText === "string" && preview.patchText) setPatchText(preview.patchText);
         else return loadPatchArtifact();
       })
       .catch(() => {
-        if (current) {
+        if (isCurrent()) {
           setDelivery(null);
           return loadPatchArtifact();
         }
         return undefined;
       });
-    return () => { current = false; };
+    return () => { disposed = true; };
   }, [activeRun?.id, activeRun?.status]);
 
   const changedFiles = delivery?.changedFiles || activeRun?.patchSummary?.changedFiles || [];
@@ -462,6 +470,7 @@ function CodingRunWorkbench({ config }) {
       const newRun = runFromResponse(response);
       if (newRun?.id) {
         const codingRun = { kind: "coding_run", ...newRun };
+        runGenerationRef.current += 1;
         selectedRunIdRef.current = codingRun.id;
         activeRunRef.current = codingRun;
         setActiveRun(codingRun);
@@ -478,53 +487,64 @@ function CodingRunWorkbench({ config }) {
 
   async function approveGate(gate, decision = "approve") {
     if (!activeRun?.id) return;
+    const runId = activeRun.id;
+    const generation = runGenerationRef.current;
+    const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     setActionLoading(true);
     setLoadError("");
     try {
       const payload = { gate, decision };
       if (gate === "delivery") payload.expectedPatchHash = currentPatchHash;
-      const response = await approveRunGate(activeRun.id, payload);
+      const response = await approveRunGate(runId, payload);
       const nextRun = runFromResponse(response);
-      if (nextRun?.id) updateRun(nextRun);
+      if (isCurrent() && nextRun?.id === runId) updateRun(nextRun);
     } catch (requestError) {
-      setLoadError(requestError.response?.data?.error || requestError.message || "Unable to update approval");
+      if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to update approval");
     } finally {
-      setActionLoading(false);
+      if (isCurrent()) setActionLoading(false);
     }
   }
 
   async function cancelActiveRun() {
     if (!activeRun?.id) return;
+    const runId = activeRun.id;
+    const generation = runGenerationRef.current;
+    const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     setActionLoading(true);
     setLoadError("");
     try {
-      const response = await cancelRun(activeRun.id, "Cancelled from the delivery workbench");
+      const response = await cancelRun(runId, "Cancelled from the delivery workbench");
       const nextRun = runFromResponse(response);
-      if (nextRun?.id) updateRun(nextRun);
+      if (isCurrent() && nextRun?.id === runId) updateRun(nextRun);
     } catch (requestError) {
-      setLoadError(requestError.response?.data?.error || requestError.message || "Unable to cancel the run");
+      if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to cancel the run");
     } finally {
-      setActionLoading(false);
+      if (isCurrent()) setActionLoading(false);
     }
   }
 
   async function createIsolatedCommit() {
     if (!activeRun?.id) return;
+    const runId = activeRun.id;
+    const generation = runGenerationRef.current;
+    const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     setActionLoading(true);
     setLoadError("");
     try {
-      const response = await deliveryCommit(activeRun.id);
+      const response = await deliveryCommit(runId);
       const nextRun = runFromResponse(response);
-      if (nextRun?.id) updateRun(nextRun);
-      if (response?.delivery) setDelivery(response.delivery);
+      if (isCurrent() && nextRun?.id === runId) updateRun(nextRun);
+      if (isCurrent() && response?.delivery) setDelivery(response.delivery);
     } catch (requestError) {
-      setLoadError(requestError.response?.data?.error || requestError.message || "Unable to create commit");
+      if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to create commit");
     } finally {
-      setActionLoading(false);
+      if (isCurrent()) setActionLoading(false);
     }
   }
 
   function selectRun(run) {
+    runGenerationRef.current += 1;
+    setActionLoading(false);
     activeRunRef.current = run;
     selectedRunIdRef.current = run.id;
     setActiveRun(run);
@@ -576,7 +596,7 @@ function CodingRunWorkbench({ config }) {
                 rows={4}
               />
               <label className="field-label" htmlFor="target-path">Target repository</label>
-              <input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder="Optional target path" />
+              <input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder="Built-in Patchboard (default)" />
               <label className="check-option">
                 <input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />
                 Require plan approval
@@ -782,16 +802,16 @@ function CodingRunWorkbench({ config }) {
           {activeRun && CANCELABLE_STATUSES.has(activeRun.status) && (
             <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>Cancel Run</button>
           )}
-          {activeRun?.status === "awaiting_delivery_approval" && (
+          {COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && currentPatchHash && !deliveryApproved && (
             <>
-              <button className="button button-primary" type="button" disabled={actionLoading || !currentPatchHash} onClick={() => approveGate("delivery")}>
+              <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("delivery")}>
                 Approve Delivery
               </button>
-              <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>Reject</button>
+              {activeRun.status === "awaiting_delivery_approval" && <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>Reject</button>}
             </>
           )}
-          {deliveryApproved && checklistReady && activeRun?.status !== "committed" && (
-            <button className="button button-primary" type="button" disabled={actionLoading} onClick={createIsolatedCommit}>
+          {COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && delivery?.canCommit && deliveryApproved && checklistReady && (
+            <button className="button button-primary" type="button" disabled={actionLoading || !delivery?.canCommit} onClick={createIsolatedCommit}>
               Create Isolated Commit
             </button>
           )}
