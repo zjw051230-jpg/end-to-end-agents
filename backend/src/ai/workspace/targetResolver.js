@@ -22,9 +22,12 @@ function resolveTarget({ config, env = process.env, projectRoot, explicitTargetP
   let configuredPath;
   let source;
 
-  if (explicitTargetPath !== undefined && explicitTargetPath !== null && String(explicitTargetPath).trim()) {
-    configuredPath = explicitTargetPath;
+  if (explicitTargetPath !== undefined) {
     source = "explicitTargetPath";
+    if (typeof explicitTargetPath !== "string" || explicitTargetPath.trim() === "") {
+      throw notFound(String(explicitTargetPath), source);
+    }
+    configuredPath = explicitTargetPath;
   } else if (env && env.TARGET_REPO_PATH) {
     configuredPath = env.TARGET_REPO_PATH;
     source = "env.TARGET_REPO_PATH";
