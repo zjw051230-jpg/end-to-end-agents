@@ -87,13 +87,13 @@ function TraceWaterfallPanel({ run }) {
         </div>
         <dl className="trace-metrics-grid">
           <Metric label="KV-Cache hit" value={`${numberFormat.format(cacheHitPct)}%`} detail={`${numberFormat.format(cachedTokens)} / ${numberFormat.format(promptTokens)} cached prompt tokens`} />
-          <Metric label="Explore" value={`${numberFormat.format(explore.turns)} turns`} detail={`${numberFormat.format(explore.totalTokens)} tokens · ${numberFormat.format(explore.latencyMs)} ms`} />
-          <Metric label="Coding" value={`${numberFormat.format(coding.turns)} turns`} detail={`${numberFormat.format(coding.totalTokens)} tokens · ${numberFormat.format(coding.latencyMs)} ms`} />
-          <Metric label="Observation compaction" value={`${numberFormat.format(usage.compactedObservations)} compacted`} detail={`${numberFormat.format(usage.compactionSavedChars)} chars saved`} />
-          <Metric label="Total tokens" value={numberFormat.format(usage.totalTokens)} />
-          <Metric label="Reasoning tokens" value={numberFormat.format(usage.reasoningTokens)} />
-          <Metric label="Repair rounds" value={numberFormat.format(run?.repairRounds)} />
-          <Metric label="Latency" value={`${numberFormat.format(usage.latencyMs)} ms`} />
+          <Metric label="Explore" value={`${numberFormat.format(number(explore.turns))} turns`} detail={`${numberFormat.format(number(explore.totalTokens))} tokens · ${numberFormat.format(number(explore.latencyMs))} ms`} />
+          <Metric label="Coding" value={`${numberFormat.format(number(coding.turns))} turns`} detail={`${numberFormat.format(number(coding.totalTokens))} tokens · ${numberFormat.format(number(coding.latencyMs))} ms`} />
+          <Metric label="Observation compaction" value={`${numberFormat.format(number(usage.compactedObservations))} compacted`} detail={`${numberFormat.format(number(usage.compactionSavedChars))} chars saved`} />
+          <Metric label="Total tokens" value={numberFormat.format(number(usage.totalTokens))} />
+          <Metric label="Reasoning tokens" value={numberFormat.format(number(usage.reasoningTokens))} />
+          <Metric label="Repair rounds" value={numberFormat.format(number(run?.repairRounds))} />
+          <Metric label="Latency" value={`${numberFormat.format(number(usage.latencyMs))} ms`} />
         </dl>
       </section>
 
@@ -121,8 +121,8 @@ function TraceWaterfallPanel({ run }) {
                     <span className={`trace-span-bar trace-span-bar--${record.kind}`} style={{ width: `${width}%` }} />
                   </div>
                   <div className="trace-span-value">
-                    <strong>{numberFormat.format(record.durationMs)} ms</strong>
-                    {record.kind === "model" && <span>{numberFormat.format(record.totalTokens)} tokens</span>}
+                    <strong>{numberFormat.format(number(record.durationMs))} ms</strong>
+                    {record.kind === "model" && <span>{numberFormat.format(number(record.totalTokens))} tokens</span>}
                   </div>
                 </div>
               );

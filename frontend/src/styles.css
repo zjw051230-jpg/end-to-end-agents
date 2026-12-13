@@ -143,7 +143,7 @@ code {
   gap: 22px;
   align-items: center;
   padding: 0 28px;
-  background: rgb(255 255 255 / 96%);
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
 
@@ -1252,17 +1252,17 @@ button.mode-button,
 .eval-suite-strip > div { min-width: 0; padding: 9px 0; border-bottom: 1px solid var(--border); }
 .eval-suite-strip dd { font-size: 10px; }
 .eval-table-scroll { max-width: 100%; overflow: auto; border: 1px solid var(--border); border-radius: 4px; }
-.eval-table { width: 100%; min-width: 780px; border-collapse: collapse; color: var(--ink); background: var(--surface); font-size: 10px; text-align: left; }
-.eval-task-table { min-width: 1040px; }
+.eval-table { width: 100%; min-width: 580px; border-collapse: collapse; color: var(--ink); background: var(--surface); font-size: 10px; text-align: left; }
+.eval-task-table { min-width: 660px; }
 .eval-table th,
-.eval-table td { padding: 8px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.eval-table td { padding: 7px 7px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .eval-table thead th { position: sticky; top: 0; color: var(--muted); background: var(--surface-subtle); font-size: 9px; font-weight: 650; white-space: nowrap; }
 .eval-table tbody tr:last-child th,
 .eval-table tbody tr:last-child td { border-bottom: 0; }
 .eval-table tbody th { color: var(--ink); font-weight: 650; white-space: nowrap; }
 .eval-ablation-table tbody th { font-family: var(--font-mono); }
 .eval-ablation-table td { font-family: var(--font-mono); white-space: nowrap; }
-.eval-task-table td:nth-child(2) { min-width: 180px; }
+.eval-task-table td:nth-child(2) { min-width: 135px; }
 .eval-result-status { display: inline-flex; padding: 3px 5px; border-radius: 3px; color: var(--muted); background: var(--surface-subtle); font-size: 9px; font-weight: 700; white-space: nowrap; }
 .eval-result-status--pass { color: var(--success); background: var(--success-soft); }
 .eval-result-status--fail { color: var(--failure); background: var(--failure-soft); }
@@ -1321,9 +1321,10 @@ button.mode-button,
   align-items: center;
   justify-content: space-between;
   padding: 10px 15px;
-  background: rgb(255 255 255 / 97%);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 6px;
+  box-shadow: 0 -2px 8px rgb(20 20 19 / 4%);
 }
 
 .dock-status,
