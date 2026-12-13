@@ -20,9 +20,12 @@ const {
   createRemotePr,
 } = require("../ai/delivery/prDeliveryAgent");
 const { chatCompletion } = require("../ai/model/openaiCompatibleClient");
+const { createRunController } = require("../runtime/runController");
+const { TERMINAL_STATUSES } = require("../runtime/runReducer");
 
-function createAiRouter({ config, taskStore }) {
+function createAiRouter({ config, taskStore, runController } = {}) {
   const router = express.Router();
+  const durableRuns = runController || createRunController({ projectRoot: config.projectRoot });
   const skillsDirectory = require("node:path").join(__dirname, "../ai/skills/definitions");
   const projectSkillsDirectory = require("node:path").join(__dirname, "../ai/skills/project");
 
@@ -84,9 +87,41 @@ function createAiRouter({ config, taskStore }) {
 
   router.post("/tasks", (req, res, next) => {
     try {
-      const { requirement, taskMode, applyChanges = false, runTests = false } = req.body || {};
+      const {
+        requirement,
+        taskMode,
+        applyChanges = false,
+        runTests = false,
+        executionMode,
+        agentMode,
+        targetPath,
+        requirePlanApproval,
+        requireDeliveryApproval,
+        metadata,
+      } = req.body || {};
       if (!requirement || !String(requirement).trim()) {
         return res.status(400).json({ error: "requirement is required" });
+      }
+
+      const autonomous = executionMode === "autonomous"
+        || agentMode === "autonomous"
+        || (config.agentMode === "autonomous"
+          && taskMode !== TASK_MODES.ALGORITHM_COMPETITION
+          && executionMode !== "legacy");
+      if (autonomous) {
+        const run = durableRuns.startRun({
+          requirement,
+          taskMode: taskMode || "software_delivery",
+          targetPath: targetPath || config.targetRepoPath || config.conduitRepoPath,
+          requirePlanApproval: requirePlanApproval !== false,
+          requireDeliveryApproval: requireDeliveryApproval !== false,
+          metadata: { ...(metadata || {}), applyChanges, runTests },
+        });
+        return res.status(202).json({
+          run,
+          task: run,
+          eventsUrl: "/api/ai/tasks/" + run.id + "/events",
+        });
       }
 
       const task = runPipeline({ requirement, taskMode, applyChanges, runTests, config });
@@ -98,13 +133,68 @@ function createAiRouter({ config, taskStore }) {
   });
 
   router.get("/tasks", (req, res) => {
-    res.json({ tasks: taskStore.list() });
+    const durable = durableRuns.listRuns();
+    const durableIds = new Set(durable.map((run) => run.id));
+    const legacy = taskStore.list().filter((task) => !durableIds.has(task.id));
+    res.json({
+      tasks: [...durable, ...legacy].sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || ""))),
+    });
   });
 
   router.get("/tasks/:taskId", (req, res) => {
+    const run = durableRuns.getRun(req.params.taskId);
+    if (run) return res.json({ task: run, run });
     const task = taskStore.get(req.params.taskId);
     if (!task) return res.status(404).json({ error: "task not found" });
     return res.json({ task });
+  });
+
+  router.get("/tasks/:taskId/events", (req, res) => {
+    const run = durableRuns.getRun(req.params.taskId);
+    if (!run) return res.status(404).json({ error: "task not found" });
+    const eventStore = durableRuns.eventStore;
+    const afterSeq = getAfterSequence(req);
+    if (req.query?.format === "json") {
+      return res.json({ events: eventStore.readEvents(run.id, { afterSeq }) });
+    }
+
+    res.set("Content-Type", "text/event-stream");
+    res.set("Cache-Control", "no-cache");
+    res.set("Connection", "keep-alive");
+    if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+    let lastSent = afterSeq;
+    let isReplaying = true;
+    let closed = false;
+    const buffered = [];
+    let unsubscribe = () => {};
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+    };
+    const closeStream = () => {
+      cleanup();
+      if (!res.writableEnded) res.end();
+    };
+    const sendEvent = (event) => {
+      if (closed || event.seq <= lastSent) return;
+      res.write("id: " + event.seq + "\nevent: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+      lastSent = event.seq;
+      if (isTerminalEvent(event.type)) closeStream();
+    };
+
+    unsubscribe = eventStore.subscribe(run.id, (event) => {
+      if (isReplaying) buffered.push(event);
+      else sendEvent(event);
+    });
+    req.on("close", cleanup);
+    if (typeof res.on === "function") res.on("close", cleanup);
+    for (const event of eventStore.readEvents(run.id, { afterSeq })) sendEvent(event);
+    isReplaying = false;
+    buffered.sort((left, right) => left.seq - right.seq).forEach(sendEvent);
+    if (!closed && TERMINAL_STATUSES.includes(run.status)) closeStream();
+    return undefined;
   });
 
   router.get("/tasks/:taskId/stages", (req, res) => {
@@ -115,6 +205,8 @@ function createAiRouter({ config, taskStore }) {
   });
 
   router.get("/tasks/:taskId/artifacts", (req, res) => {
+    const run = durableRuns.getRun(req.params.taskId);
+    if (run) return res.json({ artifacts: run.artifacts || [] });
     const task = taskStore.get(req.params.taskId);
     if (!task) return res.status(404).json({ error: "task not found" });
     if (!isAlgorithmTask(task)) return res.status(400).json({ error: "task is not an algorithm_competition workflow" });
@@ -122,6 +214,49 @@ function createAiRouter({ config, taskStore }) {
       ? task.artifacts.filter((artifact) => artifact.type === req.query.type)
       : task.artifacts;
     return res.json({ artifacts });
+  });
+
+  router.get("/tasks/:taskId/artifacts/:artifactName", (req, res, next) => {
+    try {
+      const run = durableRuns.getRun(req.params.taskId);
+      if (!run) return res.status(404).json({ error: "run not found" });
+      const content = durableRuns.eventStore.readArtifact(run.id, req.params.artifactName);
+      if (content === null) return res.status(404).json({ error: "artifact not found" });
+      return res.json({ name: req.params.artifactName, content });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.post("/tasks/:taskId/approve", (req, res, next) => {
+    try {
+      const result = durableRuns.approveRun(req.params.taskId, req.body || {});
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.post("/tasks/:taskId/cancel", (req, res, next) => {
+    try {
+      const result = durableRuns.cancelRun(req.params.taskId, req.body || {});
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.post("/tasks/:taskId/rerun", (req, res, next) => {
+    try {
+      const run = durableRuns.rerun(req.params.taskId, req.body || {});
+      return res.status(202).json({
+        run,
+        task: run,
+        eventsUrl: "/api/ai/tasks/" + run.id + "/events",
+      });
+    } catch (error) {
+      return next(error);
+    }
   });
 
   router.post("/tasks/:taskId/stages/:stageId/run", (req, res, next) => {
@@ -257,6 +392,24 @@ function createAiRouter({ config, taskStore }) {
 
 function isAlgorithmTask(task) {
   return task?.taskMode === TASK_MODES.ALGORITHM_COMPETITION;
+}
+
+function getAfterSequence(req) {
+  const header = typeof req.get === "function" ? req.get("Last-Event-ID") : null;
+  const value = header || req.headers?.["last-event-id"] || req.query?.afterSeq || 0;
+  const sequence = Number(value);
+  return Number.isFinite(sequence) && sequence > 0 ? Math.floor(sequence) : 0;
+}
+
+function isTerminalEvent(type) {
+  return [
+    "run.committed",
+    "run.pr_created",
+    "run.failed",
+    "run.stalled",
+    "run.cancelled",
+    "run.interrupted",
+  ].includes(type);
 }
 
 function attachDeliveryStage(task, status, delivery) {

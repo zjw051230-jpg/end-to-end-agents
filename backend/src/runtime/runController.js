@@ -1,0 +1,302 @@
+const crypto = require("node:crypto");
+const path = require("node:path");
+const { createEventStore } = require("./eventStore");
+const { createRunStore } = require("./runStore");
+const { TERMINAL_STATUSES } = require("./runReducer");
+
+function createRunController({
+  projectRoot = path.resolve(__dirname, "../../.."),
+  runsDir = path.join(projectRoot, ".ai-runs"),
+  eventStore = createEventStore({ runsDir }),
+  runStore = createRunStore({ runsDir, eventStore }),
+  executeRun = async (context) => {
+    context.emit("run.stalled", {
+      error: {
+        code: "EXECUTOR_NOT_CONFIGURED",
+        message: "No autonomous run executor is configured",
+      },
+    });
+  },
+} = {}) {
+  const controllers = new Map();
+  const pendingApprovals = new Map();
+  const activeRuns = new Set();
+  const completions = new Map();
+  const cancellationEvents = new Set();
+
+  function appendAndReduce(runId, type, payload = {}) {
+    eventStore.append(runId, type, payload);
+    return runStore.replayFromEvents(runId);
+  }
+
+  function startRun({
+    requirement,
+    taskMode = "software_delivery",
+    targetPath,
+    requirePlanApproval = true,
+    requireDeliveryApproval = true,
+    metadata = {},
+    parentRunId,
+    ...requestOptions
+  } = {}) {
+    if (!requirement || !String(requirement).trim()) {
+      throw httpError(400, "requirement is required", "REQUIREMENT_REQUIRED");
+    }
+    const runId = createRunId();
+    const controller = new AbortController();
+    controllers.set(runId, controller);
+    const request = {
+      requirement: String(requirement),
+      taskMode,
+      ...(targetPath ? { targetPath } : {}),
+      requirePlanApproval,
+      requireDeliveryApproval,
+      metadata,
+      ...requestOptions,
+    };
+    const createdPayload = {
+      requirement: request.requirement,
+      taskMode,
+      requirePlanApproval,
+      requireDeliveryApproval,
+      targetId: metadata?.targetId || targetPath || null,
+      ...(targetPath ? { targetPath } : {}),
+      ...(metadata && Object.keys(metadata).length ? { metadata } : {}),
+      ...(parentRunId ? { parentRunId } : {}),
+    };
+
+    eventStore.append(runId, "run.created", createdPayload);
+    const initialSnapshot = runStore.replayFromEvents(runId);
+
+    activeRuns.add(runId);
+    const context = createExecutionContext(runId, request, controller);
+    const completion = new Promise((resolve) => setImmediate(resolve))
+      .then(() => executeRun(context))
+      .catch((error) => {
+        if (controller.signal.aborted || error?.code === "RUN_CANCELLED") return;
+        const current = runStore.get(runId);
+        if (current && !isTerminal(current.status)) {
+          appendAndReduce(runId, "run.failed", {
+            error: { message: error?.message || String(error), code: error?.code || "RUN_EXECUTION_FAILED" },
+          });
+        }
+      })
+      .finally(() => {
+        activeRuns.delete(runId);
+        pendingApprovals.delete(runId);
+      });
+    completions.set(runId, completion);
+    completion.finally(() => completions.delete(runId));
+    return initialSnapshot;
+  }
+
+  function createExecutionContext(runId, request, controller) {
+    const signal = controller.signal;
+
+    function canWrite() {
+      const snapshot = runStore.get(runId);
+      return !signal.aborted && snapshot && !isTerminal(snapshot.status);
+    }
+
+    function emit(type, payload = {}) {
+      if (!canWrite()) return null;
+      return appendAndReduce(runId, type, payload);
+    }
+
+    function writeArtifact(name, content) {
+      if (!canWrite()) return null;
+      const artifact = eventStore.writeArtifact(runId, name, content);
+      emit("artifact.written", { artifact });
+      return artifact;
+    }
+
+    async function waitForApproval(gate, { patchHash, summary } = {}) {
+      if (signal.aborted) throw cancelledError();
+      const snapshot = runStore.get(runId);
+      if (!snapshot || isTerminal(snapshot.status)) throw cancelledError();
+      if (pendingApprovals.has(runId)) {
+        throw httpError(409, "An approval gate is already pending", "APPROVAL_ALREADY_PENDING");
+      }
+
+      const deferred = createDeferred();
+      const abortListener = () => deferred.reject(cancelledError());
+      pendingApprovals.set(runId, { gate, deferred });
+      signal.addEventListener("abort", abortListener, { once: true });
+      try {
+        emit("approval.requested", { gate, patchHash: patchHash || null, summary });
+        return await deferred.promise;
+      } finally {
+        signal.removeEventListener("abort", abortListener);
+        if (pendingApprovals.get(runId)?.deferred === deferred) pendingApprovals.delete(runId);
+      }
+    }
+
+    return {
+      runId,
+      request,
+      signal,
+      emit,
+      writeArtifact,
+      getSnapshot: () => runStore.get(runId),
+      waitForApproval,
+    };
+  }
+
+  function approveRun(runId, {
+    gate,
+    decision = "approve",
+    editedPlan,
+    expectedPatchHash,
+    reason,
+  } = {}) {
+    const snapshot = runStore.get(runId);
+    if (!snapshot) throw httpError(404, "run not found", "RUN_NOT_FOUND");
+    if (gate !== "plan" && gate !== "delivery") throw httpError(400, "gate must be 'plan' or 'delivery'", "INVALID_APPROVAL_GATE");
+    if (!["approve", "edit", "reject"].includes(decision)) throw httpError(400, "Invalid approval decision", "INVALID_APPROVAL_DECISION");
+
+    const previousApproval = snapshot.approvals?.[gate];
+    if (previousApproval && snapshot.pendingGate?.gate !== gate
+      && (expectedPatchHash === undefined || previousApproval.patchHash === expectedPatchHash)) {
+      return { run: snapshot, idempotent: true, status: "already_approved" };
+    }
+    if (snapshot.pendingGate?.gate !== gate) {
+      throw httpError(409, "Approval is not pending for this gate", "APPROVAL_NOT_PENDING");
+    }
+
+    const currentPatchHash = snapshot.patchSummary?.patchHash || snapshot.pendingGate.patchHash || null;
+    const expectedHashRequired = gate === "delivery";
+    if ((expectedPatchHash !== undefined || expectedHashRequired)
+      && (!expectedPatchHash || expectedPatchHash !== currentPatchHash)) {
+      throw httpError(409, "The patch has changed since approval was requested", "STALE_PATCH_HASH");
+    }
+
+    const payload = {
+      gate,
+      decision,
+      ...(expectedPatchHash ? { patchHash: expectedPatchHash } : {}),
+      ...(editedPlan !== undefined ? { editedPlan } : {}),
+      ...(reason ? { reason } : {}),
+    };
+    if (decision === "reject") {
+      appendAndReduce(runId, "approval.rejected", { ...payload, reason: reason || "Approval rejected" });
+    } else {
+      appendAndReduce(runId, "approval.granted", payload);
+    }
+
+    const pending = pendingApprovals.get(runId);
+    if (pending?.gate === gate) {
+      pending.deferred.resolve({
+        decision,
+        editedPlan,
+        reason,
+        patchHash: expectedPatchHash || snapshot.pendingGate.patchHash || null,
+      });
+    }
+    return { run: runStore.get(runId), idempotent: false };
+  }
+
+  function cancelRun(runId, { reason = "Cancelled by user" } = {}) {
+    const snapshot = runStore.get(runId);
+    if (!snapshot) throw httpError(404, "run not found", "RUN_NOT_FOUND");
+    if (isTerminal(snapshot.status)) return { run: snapshot, idempotent: true };
+
+    controllers.get(runId)?.abort();
+    if (!cancellationEvents.has(runId)) {
+      cancellationEvents.add(runId);
+      appendAndReduce(runId, "run.cancelled", { reason });
+    }
+    const pending = pendingApprovals.get(runId);
+    if (pending) pending.deferred.reject(cancelledError());
+    return { run: runStore.get(runId), idempotent: false };
+  }
+
+  function rerun(runId, overrides = {}) {
+    const historical = runStore.get(runId);
+    if (!historical) throw httpError(404, "run not found", "RUN_NOT_FOUND");
+    const {
+      requirement = historical.requirement,
+      taskMode = historical.taskMode,
+      targetPath = historical.targetPath,
+      requirePlanApproval = historical.requirePlanApproval,
+      requireDeliveryApproval = historical.requireDeliveryApproval,
+      metadata = historical.metadata || {},
+    } = overrides;
+    return startRun({
+      ...overrides,
+      requirement,
+      taskMode,
+      targetPath,
+      requirePlanApproval,
+      requireDeliveryApproval,
+      metadata,
+      parentRunId: runId,
+    });
+  }
+
+  function isActive(runId) {
+    return activeRuns.has(runId);
+  }
+
+  function waitForIdle(runId) {
+    return completions.get(runId) || Promise.resolve();
+  }
+
+  function getRun(runId) {
+    return runStore.get(runId);
+  }
+
+  function listRuns() {
+    return runStore.list();
+  }
+
+  function recoverInterruptedRuns() {
+    return runStore.recoverInterruptedRuns();
+  }
+
+  return {
+    startRun,
+    approveRun,
+    cancelRun,
+    rerun,
+    isActive,
+    waitForIdle,
+    getRun,
+    listRuns,
+    recoverInterruptedRuns,
+    eventStore,
+    runStore,
+  };
+}
+
+function createRunId() {
+  return "run-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function isTerminal(status) {
+  return TERMINAL_STATUSES.includes(status);
+}
+
+function cancelledError() {
+  const error = new Error("Run was cancelled");
+  error.code = "RUN_CANCELLED";
+  return error;
+}
+
+function httpError(statusCode, message, code) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  error.code = code;
+  return error;
+}
+
+module.exports = { createRunController };
