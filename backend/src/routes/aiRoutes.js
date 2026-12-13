@@ -34,12 +34,22 @@ function createAiRouter({ config, taskStore, runController } = {}) {
   router.get("/config", (req, res) => {
     const skills = loadSkills(skillsDirectory);
     const projectSkills = loadProjectSkills(projectSkillsDirectory);
+    const resolvedLlm = config.llm || config.ark || {};
     res.json({
       repoPath: config.conduitRepoPath,
+      targetRepoPath: config.targetRepoPath || config.conduitRepoPath,
+      agentMode: config.agentMode || "legacy",
+      llm: {
+        provider: resolvedLlm.provider || "openai-compatible",
+        model: resolvedLlm.model || "",
+        baseUrl: resolvedLlm.baseUrl || "",
+        modelConfigured: Boolean(resolvedLlm.model),
+        apiKeyConfigured: Boolean(resolvedLlm.apiKey),
+      },
       ark: {
-        baseUrl: config.ark.baseUrl,
-        modelConfigured: Boolean(config.ark.model),
-        apiKeyConfigured: Boolean(config.ark.apiKey),
+        baseUrl: config.ark?.baseUrl || "",
+        modelConfigured: Boolean(config.ark?.model),
+        apiKeyConfigured: Boolean(config.ark?.apiKey),
       },
       skillCount: skills.length + projectSkills.length,
       legacySkillCount: skills.length,
