@@ -11,6 +11,7 @@ const { DEFAULT_RUN_BUDGETS } = require("../../orchestration/runBudget");
 const { runHiddenAcceptance } = require("./acceptanceRunner");
 const { aggregateEvalMetrics } = require("./metrics");
 const { getCodingEvalTasks } = require("./taskManifest");
+const { createLessonMemoryStore } = require("../../memory/lessonMemoryStore");
 
 const LIVE_DEFAULT_BUDGETS = Object.freeze({
   maxTurns: 30,
@@ -31,6 +32,7 @@ async function runCodingEvalSuite({
   scriptedProvidersByTask = {},
   budgets = {},
   keepWorkspaces = false,
+  memoryEnabled = false,
   outFile,
 } = {}) {
   if (mode !== "scripted" && mode !== "live") throw new TypeError('mode must be "scripted" or "live"');
@@ -38,6 +40,7 @@ async function runCodingEvalSuite({
   const resolvedProjectRoot = path.resolve(projectRoot || config.projectRoot || path.resolve(__dirname, "../../../../.."));
   const runtimeConfig = { ...config, projectRoot: resolvedProjectRoot, targetRepoExplicit: false };
   const tasks = getCodingEvalTasks(taskIds);
+  const lessonMemoryStore = memoryEnabled === true ? createLessonMemoryStore({ memoryDir: path.join(resolvedProjectRoot, ".ai-runs", "memory") }) : undefined;
   const startedAt = new Date().toISOString();
   const evaluationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "coding-eval-suite-"));
   const secrets = [runtimeConfig.llm?.apiKey, runtimeConfig.ark?.apiKey].filter((value) => typeof value === "string" && value.length > 0);
@@ -58,6 +61,8 @@ async function runCodingEvalSuite({
         secrets,
         workspaceManager: undefined,
         runTag: "",
+        memoryEnabled: memoryEnabled === true,
+        lessonMemoryStore,
       }));
     }
   } finally {
@@ -70,6 +75,7 @@ async function runCodingEvalSuite({
     runner: "codingEvalRunner",
     mode,
     arm,
+    memoryEnabled: Boolean(memoryEnabled),
     trials,
     model,
     startedAt,
@@ -86,7 +92,7 @@ async function runCodingEvalSuite({
   return report;
 }
 
-async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets, workspaceManager: sharedWorkspaceManager, runTag = "" }) {
+async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets, workspaceManager: sharedWorkspaceManager, runTag = "", memoryEnabled = false, lessonMemoryStore }) {
   const startedAtMs = Date.now();
   const taskRuntimeRoot = path.join(evaluationRoot, runTag || task.id);
   const workspaceManager = sharedWorkspaceManager || createWorkspaceManager({
@@ -111,6 +117,7 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
       workspaceManager,
       modelClient: taskModelClient,
       budgets,
+      lessonMemoryStore,
       targetResolver: ({ projectRoot: targetRoot }) => resolveTarget({
         projectRoot: targetRoot,
         config: { projectRoot: targetRoot, targetRepoExplicit: false },
@@ -127,6 +134,7 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
       taskMode: "software_delivery",
       requirePlanApproval: false,
       requireDeliveryApproval: false,
+      memoryEnabled: memoryEnabled === true,
       acceptanceCriteria: [
         `Pass the independent hidden acceptance suite at ${task.acceptanceTestPath}`,
         "Pass the registered full Patchboard regression profile.",
@@ -171,6 +179,7 @@ async function runOneTask({ task, projectRoot, config, mode, modelClient, script
     difficulty: task.difficulty,
     category: task.category,
     mode,
+    memoryEnabled: Boolean(memoryEnabled),
     model: modelName(taskModelClient, config, mode),
     status: snapshot?.status || "failed",
     verified,

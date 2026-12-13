@@ -23,6 +23,7 @@ function createCodingRunExecutor({
   targetResolver = resolveTarget,
   nowImpl,
   maxToolOutputChars = 12000,
+  lessonMemoryStore,
 } = {}) {
   const manager = workspaceManager || createWorkspaceManager({ projectRoot: config.projectRoot });
   const client = modelClient || createModelClient({ config });
@@ -30,9 +31,30 @@ function createCodingRunExecutor({
   return async function executeRun(context) {
     const { runId, request = {}, signal, emit = () => {}, writeArtifact = () => null, waitForApproval } = context;
     let workspace;
+    let target;
+    let patchStateForMemory;
+    let receiptForMemory;
+    let repairRoundsForMemory = 0;
+    let memoryRecorded = false;
+    const recordLesson = (status, failureReason, error) => {
+      if (memoryRecorded || request.memoryEnabled !== true || !lessonMemoryStore) return;
+      memoryRecorded = true;
+      try {
+        const input = {
+          runId, targetId: target?.targetId || target?.kind || request.metadata?.targetId,
+          requirement: request.requirement, status,
+          changedFiles: patchStateForMemory?.changedFiles || [], repairRounds: repairRoundsForMemory || context.repairRounds || 0,
+          failureReason, error, verificationReceipt: receiptForMemory,
+        };
+        const result = typeof lessonMemoryStore.distillRunLesson === "function"
+          ? lessonMemoryStore.distillRunLesson(input)
+          : typeof lessonMemoryStore.appendLesson === "function" ? lessonMemoryStore.appendLesson(input) : null;
+        if (result && typeof result.catch === "function") result.catch(() => {});
+      } catch { /* Optional memory I/O must not affect delivery. */ }
+    };
     try {
       if (signal?.aborted) return { status: "cancelled" };
-      const target = targetResolver({ config, projectRoot: config.projectRoot, explicitTargetPath: request.targetPath });
+      target = targetResolver({ config, projectRoot: config.projectRoot, explicitTargetPath: request.targetPath });
       workspace = await manager.prepareWorkspace({ runId, target });
       const workspaceRoot = workspace.workspacePath;
       protectOwnershipMarker(workspaceRoot, workspace.ownershipMarker);
@@ -77,6 +99,13 @@ function createCodingRunExecutor({
         skillHints: request.skillHints || [],
       });
       const repoMap = buildCompactRepoMap({ workspaceRoot, policy, maxChars: request.repoMapMaxChars || 4000 });
+      let priorLessons = "";
+      if (request.memoryEnabled === true && lessonMemoryStore?.retrieveRelevantLessons) {
+        try {
+          const retrieved = await lessonMemoryStore.retrieveRelevantLessons({ targetId: target.targetId || target.kind, query: request.requirement, limit: 3, maxChars: 1200 });
+          if (retrieved?.digestText) priorLessons = `Prior Scoped Lessons (advisory):\n${retrieved.digestText}`;
+        } catch { /* Optional memory read failures are ignored. */ }
+      }
       const exploreRuntime = createToolRuntime({
         workspaceRoot,
         baseCommit: workspace.baseCommit,
@@ -93,6 +122,7 @@ function createCodingRunExecutor({
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Compact repository map:\n${repoMap.text}`,
           `Baseline verification:\n${JSON.stringify(baselineReceipt)}`,
+          ...(priorLessons ? [priorLessons] : []),
         ].join("\n\n"),
       }];
       const loopDetector = createLoopDetector();
@@ -109,7 +139,9 @@ function createCodingRunExecutor({
       });
       if (signal?.aborted || exploration.status === "cancelled") return { status: "cancelled" };
       if (exploration.status !== "completed") {
-        return failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration);
+        const failed = failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration);
+        recordLesson(failed.status, failed.reason, { code: failed.errorCode });
+        return failed;
       }
       const handoff = exploreCollector.buildHandoffDigest();
 
@@ -188,7 +220,10 @@ function createCodingRunExecutor({
       if (signal?.aborted || result.status === "cancelled") return { status: "cancelled" };
 
       patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+      patchStateForMemory = patchState;
+      repairRoundsForMemory = budget.snapshot().repairRounds;
       const verificationReceipt = codingRuntime.getLatestVerificationReceipt();
+      receiptForMemory = verificationReceipt;
       const publicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState });
       writeArtifact("patch.diff", publicPatch.patchText);
       writeArtifact("verification.json", {
@@ -215,6 +250,7 @@ function createCodingRunExecutor({
           const approval = await waitForApproval("delivery", { patchHash: patchState.patchHash, summary });
           if (signal?.aborted || approval?.decision === "reject") return { status: signal?.aborted ? "cancelled" : "rejected" };
         }
+        recordLesson("verified");
         return { status: "verified", patchState, verificationReceipt, checklist: result.checklist, budget: budget.snapshot() };
       }
       if (result.status === "stalled") {
@@ -222,15 +258,20 @@ function createCodingRunExecutor({
           error: { code: "AGENT_LOOP_STALLED", reason: result.reason, detail: result.detail },
           evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
         });
+        recordLesson("stalled", result.reason, { code: "AGENT_LOOP_STALLED" });
         return { ...result, patchState };
       }
-      return failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The bounded coding loop did not verify successfully", {
+      const failed = failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The bounded coding loop did not verify successfully", {
         ...result,
         evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
       });
+      recordLesson(failed.status, failed.reason, { code: failed.errorCode });
+      return failed;
     } catch (error) {
       if (signal?.aborted || error?.code === "RUN_CANCELLED") return { status: "cancelled" };
-      return failRun(emit, error?.code || "RUN_EXECUTION_FAILED", error?.message || String(error), { details: error?.details });
+      const failed = failRun(emit, error?.code || "RUN_EXECUTION_FAILED", error?.message || String(error), { details: error?.details });
+      recordLesson(failed.status, failed.reason, { code: failed.errorCode });
+      return failed;
     }
   };
 }

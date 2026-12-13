@@ -24,6 +24,7 @@ async function main(argv = process.argv.slice(2)) {
       arms: options.arms,
       trials: options.trials,
       mode: options.mode,
+      memoryEnabled: options.memoryEnabled,
       outFile,
     })
     : await runCodingEvalSuite({
@@ -31,6 +32,7 @@ async function main(argv = process.argv.slice(2)) {
       config,
       taskIds: options.tasks,
       mode: options.mode,
+      memoryEnabled: options.memoryEnabled,
       outFile,
     });
 
@@ -61,7 +63,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 function parseArguments(argv) {
-  const options = { mode: "scripted", tasks: ["T01"], out: null, ablation: false, arms: [...ABLATION_ARMS], trials: 1 };
+  const options = { mode: "scripted", tasks: ["T01"], out: null, ablation: false, arms: [...ABLATION_ARMS], trials: 1, memoryEnabled: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--mode") {
@@ -74,6 +76,10 @@ function parseArguments(argv) {
       options.tasks = [...ALL_TASKS];
     } else if (argument === "--ablation") {
       options.ablation = true;
+    } else if (argument === "--memory") {
+      const value = requiredValue(argv, ++index, argument);
+      if (value !== "on" && value !== "off") throw new Error("--memory must be on or off");
+      options.memoryEnabled = value === "on";
     } else if (argument === "--arms") {
       options.arms = parseArmList(requiredValue(argv, ++index, argument));
     } else if (argument === "--trials") {
