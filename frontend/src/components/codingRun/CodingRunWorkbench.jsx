@@ -12,6 +12,8 @@ import {
   submitAutonomousRun,
 } from "../../lib/apiClient";
 import { UnifiedDiffView } from "./UnifiedDiffView";
+import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
+import { EvalDashboardPanel } from "./EvalDashboardPanel";
 
 const TERMINAL_STATUSES = new Set(["committed", "pr_created", "failed", "stalled", "cancelled", "interrupted"]);
 const CANCELABLE_STATUSES = new Set([
@@ -664,7 +666,7 @@ function CodingRunWorkbench({ config }) {
             {activeRun && <span className={`status-chip ${statusClass}`}>{displayStatus(activeRun)}</span>}
           </div>
           <div className="artifact-tabs" role="tablist" aria-label="Run artifact tabs">
-            {[["plan", "Plan"], ["changes", "Changes"], ["verify", "Verify & Logs"]].map(([value, label]) => (
+            {[["plan", "Plan"], ["changes", "Changes"], ["verify", "Verify & Logs"], ["trace", "Trace"], ["eval", "Eval"]].map(([value, label]) => (
               <button
                 key={value}
                 role="tab"
@@ -761,6 +763,8 @@ function CodingRunWorkbench({ config }) {
                 </div>
               </section>
             )}
+            {tab === "trace" && <TraceWaterfallPanel run={activeRun} />}
+            {tab === "eval" && <EvalDashboardPanel />}
           </div>
         </section>
 

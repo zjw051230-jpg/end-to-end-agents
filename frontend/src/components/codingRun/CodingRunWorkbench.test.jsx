@@ -7,6 +7,8 @@ import {
   cancelRun,
   deliveryCommit,
   deliveryPreview,
+  fetchEvalReports,
+  fetchEvalTasks,
   fetchRunEvents,
   fetchTask,
   fetchTasks,
@@ -19,6 +21,8 @@ vi.mock("../../lib/apiClient", () => ({
   cancelRun: vi.fn(),
   deliveryCommit: vi.fn(),
   deliveryPreview: vi.fn(),
+  fetchEvalReports: vi.fn(),
+  fetchEvalTasks: vi.fn(),
   fetchArtifactContent: vi.fn(),
   fetchRunEvents: vi.fn(),
   fetchTask: vi.fn(),
@@ -76,6 +80,8 @@ describe("CodingRunWorkbench", () => {
     fetchRunEvents.mockResolvedValue({ events: [] });
     fetchTask.mockResolvedValue({ task: createRun() });
     deliveryPreview.mockResolvedValue({ delivery: null });
+    fetchEvalTasks.mockResolvedValue({ tasks: [] });
+    fetchEvalReports.mockResolvedValue({ reports: [] });
     approveRunGate.mockResolvedValue({ run: createRun({ status: "running", pendingGate: null }) });
     cancelRun.mockResolvedValue({ run: createRun({ status: "cancelled" }) });
     deliveryCommit.mockResolvedValue({ task: createRun({ status: "committed" }), delivery: { status: "committed" } });
@@ -353,5 +359,145 @@ describe("CodingRunWorkbench", () => {
     await waitFor(() => expect(approveRunGate).toHaveBeenCalledWith("verified-unapproved", { gate: "delivery", decision: "approve", expectedPatchHash: patchHash }));
     fireEvent.click(await screen.findByRole("button", { name: "Create Isolated Commit" }));
     await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("verified-unapproved"));
+  });
+
+  test("switches the diff to aligned split columns with parsed old and new line numbers", async () => {
+    const patchText = [
+      "diff --git a/src/summary.js b/src/summary.js",
+      "--- a/src/summary.js",
+      "+++ b/src/summary.js",
+      "@@ -10,2 +20,2 @@",
+      " const before = true;",
+      "-const label = 'Old';",
+      "+const label = 'New';",
+    ].join("\n");
+    const run = createRun({
+      status: "verified",
+      patchSummary: { changedFiles: ["src/summary.js"], additions: 1, deletions: 1 },
+    });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    deliveryPreview.mockResolvedValue({ delivery: { patchText, changedFiles: ["src/summary.js"], additions: 1, deletions: 1 } });
+
+    render(<CodingRunWorkbench />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Changes" }));
+    expect(await screen.findByText("-const label = 'Old';")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+
+    const split = screen.getByRole("table", { name: "Split diff for src/summary.js" });
+    expect(within(split).getByRole("columnheader", { name: "Old" })).toBeTruthy();
+    expect(within(split).getByRole("columnheader", { name: "New" })).toBeTruthy();
+    const oldText = within(split).getByText("const label = 'Old';");
+    const newText = within(split).getByText("const label = 'New';");
+    expect(oldText.closest("[role=row]").textContent).toContain("11");
+    expect(newText.closest("[role=row]").textContent).toContain("21");
+    expect(oldText.closest("[role=row]").textContent).toContain("const label = 'New';");
+  });
+
+  test("shows trace cache, phase, compaction, and execution span analytics", async () => {
+    const run = createRun({
+      usage: {
+        cacheHitPct: 37.5,
+        cachedTokens: 150,
+        promptTokens: 400,
+        compactedObservations: 2,
+        compactionSavedChars: 860,
+        totalTokens: 930,
+        reasoningTokens: 120,
+        latencyMs: 1750,
+        byPhase: {
+          explore: { turns: 2, totalTokens: 320, latencyMs: 700 },
+          coding: { turns: 1, totalTokens: 610, latencyMs: 1050 },
+        },
+      },
+      repairRounds: 1,
+      spans: [{ kind: "model", phase: "explore", latencyMs: 700, totalTokens: 320, seq: 1, timestamp: "2026-12-14T10:00:00.000Z" }],
+      timeline: [{ kind: "tool", tool: "search_code", summary: "Searched issue service", phase: "explore", durationMs: 120, seq: 2, startedAt: "2026-12-14T10:00:01.000Z" }],
+    });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+
+    render(<CodingRunWorkbench />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Trace" }));
+
+    expect(screen.getByRole("heading", { name: "Cost & Context Efficiency Summary" })).toBeTruthy();
+    expect(screen.getByText("37.5%")).toBeTruthy();
+    expect(screen.getByText("Explore")).toBeTruthy();
+    expect(screen.getByText("Coding")).toBeTruthy();
+    expect(screen.getByText("2 compacted")).toBeTruthy();
+    expect(screen.getByText("860 chars saved")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Execution Span Waterfall" })).toBeTruthy();
+    expect(screen.getByText("Model turn")).toBeTruthy();
+    expect(screen.getByText("Searched issue service")).toBeTruthy();
+    expect(screen.getAllByText("930").length).toBeGreaterThan(0);
+  });
+
+  test("loads eval APIs and renders ablation arms with the eight-task matrix and exact mode labels", async () => {
+    const taskIds = ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08"];
+    fetchEvalTasks.mockResolvedValue({ tasks: taskIds.map((id, index) => ({
+      id,
+      title: `Benchmark task ${index + 1}`,
+      difficulty: index < 2 ? "Easy" : "Medium",
+      category: "patchboard",
+    })) });
+    const metrics = {
+      taskCount: 8,
+      passAt1: { ratio: 0.5, numerator: 4, denominator: 8 },
+      passPowK: { ratio: 0.25, numerator: 2, denominator: 8 },
+      firstPatchPassRate: 0.25,
+      repairTriggeredCount: 4,
+      medianLatencyMs: 1200,
+      p95LatencyMs: 2100,
+      tokensPerSuccess: 850,
+      avgToolCalls: 3,
+    };
+    const liveReport = {
+      runner: "ablationRunner",
+      outFile: "/repo/.ai-runs/eval-ablation-live.json",
+      mode: "live",
+      model: "model-live",
+      finishedAt: "2026-12-14T10:15:00.000Z",
+      comparison: ["single-shot", "search-edit", "full-repair"].map((arm) => ({ arm, metrics: { ...metrics, arm } })),
+      byArm: { "full-repair": { results: [{
+        id: "T01",
+        taskId: "T01",
+        passed: true,
+        verified: true,
+        accepted: true,
+        publicRegression: { passed: true },
+        hiddenAcceptance: { passed: true },
+        usage: { turns: 3, toolCalls: 4, totalTokens: 1700 },
+        durationMs: 950,
+      }] } },
+    };
+    const scriptedReport = {
+      runner: "codingEvalRunner",
+      fileName: "eval-suite-scripted.json",
+      mode: "scripted",
+      model: "scripted-mock",
+      finishedAt: "2026-12-13T10:15:00.000Z",
+      metrics: { ...metrics, repairSuccessCount: 2, cachedTokens: 300, totalTokens: 6800 },
+      results: [],
+    };
+    fetchEvalReports.mockResolvedValue({ reports: [liveReport, scriptedReport], latest: liveReport });
+
+    render(<CodingRunWorkbench />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Eval" }));
+
+    expect(await screen.findByRole("heading", { name: "3-arm ablation comparison" })).toBeTruthy();
+    expect(fetchEvalTasks).toHaveBeenCalled();
+    expect(fetchEvalReports).toHaveBeenCalled();
+    expect(screen.getAllByText("eval-ablation-live.json")).toHaveLength(2);
+    expect(screen.getByText("mode: live")).toBeTruthy();
+    expect(screen.getByText("single-shot")).toBeTruthy();
+    expect(screen.getByText("search-edit")).toBeTruthy();
+    expect(screen.getByText("full-repair")).toBeTruthy();
+    const matrix = screen.getByRole("region", { name: "Patchboard task matrix" });
+    taskIds.forEach((id) => expect(within(matrix).getByText(id)).toBeTruthy());
+    expect(within(matrix).getAllByText("PASS")).toHaveLength(3);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Evaluation report" }), { target: { value: "1" } });
+    expect(await screen.findByText("mode: scripted")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Suite summary" })).toBeTruthy();
   });
 });

@@ -17,6 +17,14 @@ export function fetchTasks() {
   }
 }
 
+export function fetchEvalTasks() {
+  return readData(axios.get("/api/ai/eval/tasks"));
+}
+
+export function fetchEvalReports() {
+  return readData(axios.get("/api/ai/eval/reports"));
+}
+
 export function submitAutonomousRun({
   requirement,
   requirePlanApproval,
