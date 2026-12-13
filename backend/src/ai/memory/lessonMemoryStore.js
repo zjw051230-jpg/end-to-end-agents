@@ -4,6 +4,18 @@ const crypto = require("node:crypto");
 
 const MAX_RECORD_CHARS = 600;
 const DEFAULT_MEMORY_DIR = path.resolve(__dirname, "../../../../.ai-runs/memory");
+const SAFE_FAILURES = Object.freeze({
+  AGENT_LOOP_STALLED: "The agent loop stalled before verified completion.",
+  TURN_BUDGET_EXCEEDED: "The run reached its turn budget before verified completion.",
+  TOOL_BUDGET_EXCEEDED: "The run reached its tool budget before verified completion.",
+  TIME_BUDGET_EXCEEDED: "The run reached its time budget before verified completion.",
+  MODEL_TIMEOUT: "The model request timed out.",
+  MODEL_ERROR: "The model request failed.",
+  VERIFICATION_FAILED: "Registered verification did not pass.",
+  SCOPE_DENIED: "A requested operation was denied by workspace policy.",
+  PATCH_INVALID: "The proposed patch was invalid.",
+  TESTS_FAILED: "Registered verification did not pass.",
+});
 
 function createLessonMemoryStore({ memoryDir = DEFAULT_MEMORY_DIR } = {}) {
   const filePath = path.join(path.resolve(memoryDir), "lessons.jsonl");
@@ -19,11 +31,12 @@ function createLessonMemoryStore({ memoryDir = DEFAULT_MEMORY_DIR } = {}) {
   };
 }
 
-function distillRunLesson({ runId, targetId, requirement, status, changedFiles = [], repairRounds = 0, failureReason, error, verificationReceipt } = {}) {
+function distillRunLesson({ runId, targetId, scopeKey, requirement, status, changedFiles = [], repairRounds = 0, errorCode, error, verificationReceipt } = {}) {
   const outcome = ["verified", "committed"].includes(status) ? "success" : "failure";
   const touchedPaths = unique((Array.isArray(changedFiles) ? changedFiles : []).map(sanitizePath).filter(Boolean)).slice(0, 8);
   const cleanRequirement = cleanText(requirement, 160);
-  const reason = cleanText(failureReason || error?.code || verificationReceipt?.failureReason, 110);
+  const code = typeof errorCode === "string" ? errorCode : typeof error?.code === "string" ? error.code : "";
+  const reason = SAFE_FAILURES[code] || "The run did not complete successfully; inspect the scoped result before retrying.";
   const keywords = unique(`${cleanRequirement} ${touchedPaths.join(" ")}`.toLowerCase().match(/[a-z0-9_-]{2,}/g) || []).slice(0, 12);
   const repairs = Number.isFinite(Number(repairRounds)) ? Math.max(0, Math.min(20, Math.floor(Number(repairRounds)))) : 0;
   const layerSummary = touchedPaths.length ? `Updated ${touchedPaths.slice(0, 3).join(", ")}` : "No scoped file changes were recorded";
@@ -31,28 +44,31 @@ function distillRunLesson({ runId, targetId, requirement, status, changedFiles =
     id: crypto.randomUUID(),
     runId: cleanText(runId, 48),
     targetId: cleanText(targetId, 80),
+    ...(typeof scopeKey === "string" ? { scopeKey } : {}),
     outcome,
     keywords,
     touchedPaths,
     repairRounds: repairs,
     takeaway: outcome === "success"
       ? cleanText(`${layerSummary}; ${repairs ? `self-repair succeeded after ${repairs} repair round${repairs === 1 ? "" : "s"}` : "verification succeeded"}.`, 180)
-      : cleanText(`Avoid repeating this approach; verify changes against the registered checks and inspect the scoped failure before retrying. ${reason ? `Failure: ${reason}.` : ""}`, 220),
-    pitfall: outcome === "success" ? null : cleanText(`${reason || "Run failed or stalled"}${touchedPaths.length ? `; affected ${touchedPaths.slice(0, 2).join(", ")}` : ""}`, 150),
+      : cleanText(`Avoid repeating this approach; ${reason}`, 220),
+    pitfall: outcome === "success" ? null : cleanText(`${reason}${touchedPaths.length ? ` Affected paths: ${touchedPaths.slice(0, 2).join(", ")}` : ""}`, 150),
     createdAt: new Date().toISOString(),
   };
   return fitRecord(lesson);
 }
 
-function retrieveRelevantLessons({ targetId, query = "", candidatePaths = [], limit = 3, maxChars = 1200, filePath, memoryDir } = {}) {
+function retrieveRelevantLessons({ targetId, scopeKey, query = "", candidatePaths = [], limit = 3, maxChars = 1200, filePath, memoryDir } = {}) {
   const sourcePath = filePath || path.join(path.resolve(memoryDir || DEFAULT_MEMORY_DIR), "lessons.jsonl");
   const safeLimit = Math.max(0, Math.min(20, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 3));
   const safeMax = Math.max(0, Math.min(1200, Number.isFinite(Number(maxChars)) ? Math.floor(Number(maxChars)) : 1200));
-  if (!targetId || safeLimit === 0 || safeMax === 0) return { lessons: [], digestText: "" };
+  if ((!targetId && typeof scopeKey !== "string") || safeLimit === 0 || safeMax === 0) return { lessons: [], digestText: "" };
   const queryTokens = new Set(cleanText(query, 1000).toLowerCase().match(/[a-z0-9_-]{2,}/g) || []);
   const paths = (Array.isArray(candidatePaths) ? candidatePaths : []).map(sanitizePath).filter(Boolean);
   const lessons = readLessons(sourcePath)
-    .filter((lesson) => lesson.targetId === cleanText(targetId, 80))
+    .filter((lesson) => typeof scopeKey === "string"
+      ? lesson.scopeKey === scopeKey
+      : lesson.targetId === cleanText(targetId, 80))
     .map((lesson) => ({ lesson, score: lessonScore(lesson, queryTokens, paths) }))
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || b.lesson.createdAt.localeCompare(a.lesson.createdAt));
@@ -97,10 +113,23 @@ function readLessons(filePath) {
     return lines.flatMap((line) => {
       try {
         const item = JSON.parse(line);
-        return item && typeof item === "object" && typeof item.targetId === "string" ? [item] : [];
+        return validLesson(item) ? [item] : [];
       } catch { return []; }
     });
   } catch { return []; }
+}
+
+function validLesson(item) {
+  return !!item && typeof item === "object" && !Array.isArray(item)
+    && typeof item.targetId === "string" && item.targetId.length <= 80
+    && (item.scopeKey === undefined || (typeof item.scopeKey === "string" && item.scopeKey.length <= 300))
+    && ["success", "failure"].includes(item.outcome)
+    && Array.isArray(item.keywords) && item.keywords.length <= 12 && item.keywords.every((value) => typeof value === "string" && value.length <= 100)
+    && Array.isArray(item.touchedPaths) && item.touchedPaths.length <= 8 && item.touchedPaths.every((value) => typeof value === "string" && value.length <= 120)
+    && Number.isInteger(item.repairRounds) && item.repairRounds >= 0 && item.repairRounds <= 20
+    && typeof item.takeaway === "string" && item.takeaway.length <= 220
+    && (item.pitfall === null || (typeof item.pitfall === "string" && item.pitfall.length <= 150))
+    && typeof item.createdAt === "string" && item.createdAt.length <= 64;
 }
 
 function appendCleanLine(filePath, lesson) {

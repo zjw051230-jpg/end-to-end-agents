@@ -10,6 +10,8 @@ const { reduceRunEvents } = require("./runReducer");
 const { createAiRouter } = require("../routes/aiRoutes");
 const { resolveTarget } = require("../ai/workspace/targetResolver");
 const { resolveVerificationProfiles } = require("../ai/verification/verificationProfiles");
+const { runBoundedAgentLoop } = require("../ai/orchestration/agentLoop");
+const { createRunBudget } = require("../ai/orchestration/runBudget");
 
 function deferred() {
   let resolve;
@@ -133,6 +135,30 @@ function waitForEvent(eventStore, runId, type) {
 }
 
 describe("durable run runtime", () => {
+  it("retains the starting durable sequence on tool timeline entries", () => {
+    const run = reduceRunEvents([
+      { seq: 1, runId: "seq-run", type: "run.created", timestamp: "2026-01-01T00:00:00.000Z", payload: {} },
+      { seq: 17, runId: "seq-run", type: "tool.started", timestamp: "2026-01-01T00:00:01.000Z", payload: { tool: "read_file", toolCallId: "seq-call" } },
+      { seq: 18, runId: "seq-run", type: "tool.completed", timestamp: "2026-01-01T00:00:01.000Z", payload: { tool: "read_file", toolCallId: "seq-call" } },
+    ]);
+    expect(run.timeline.find((entry) => entry.kind === "tool")).toMatchObject({ seq: 17, status: "completed" });
+  });
+
+  it("emits structured error codes on durable tool.completed events", async () => {
+    const runTool = async (result, id) => {
+      const events = [];
+      const turn = { finishReason: "tool_calls", assistantMessage: { role: "assistant", tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }] } };
+      let callCount = 0;
+      await runBoundedAgentLoop({
+        phase: "explore", messages: [], modelClient: { completeTurn: async () => ++callCount === 1 ? turn : { finishReason: "stop", assistantMessage: { role: "assistant", content: "done" } } },
+        toolRuntime: { getToolSchemas: () => [], executeToolCall: () => result },
+        budget: createRunBudget(), emit: (type, payload) => events.push({ type, payload }),
+      });
+      return events.find((event) => event.type === "tool.completed").payload.errorCode;
+    };
+    expect(await runTool({ ok: false, errorCode: "SCOPE_DENIED", message: "denied" }, "denied")).toBe("SCOPE_DENIED");
+    expect(await runTool({ ok: true }, "allowed")).toBeNull();
+  });
   test("reconstructs cache, phase, compaction, and span telemetry from events", async () => {
     const harness = createHarness({
       executeRun: async (context) => {

@@ -2,6 +2,21 @@ const { createExploreEvidenceCollector } = require("./exploreHandoff");
 const { compactObservationHistory } = require("./observationBudget");
 
 describe("exploration evidence handoff", () => {
+  it("replaces all excerpts when a reread observes a new file revision", () => {
+    const collector = createExploreEvidenceCollector();
+    const read = (hash, content) => collector.recordToolResult({ toolName: "read_file", args: { startLine: 1, endLine: 2 }, result: { ok: true, relativePath: "src/a.js", contentHash: hash, totalLines: 2, startLine: 1, endLine: 2, content } });
+    read("old", "1: OLD_SECRET\n2: old");
+    read("new", "1: NEW_VERSION\n2: new");
+    const digest = collector.buildHandoffDigest();
+    expect(digest.text).toContain("NEW_VERSION");
+    expect(digest.text).not.toContain("OLD_SECRET");
+  });
+
+  it("drops stale or unreadable evidence before constructing the handoff", () => {
+    const collector = createExploreEvidenceCollector();
+    collector.recordToolResult({ toolName: "read_file", args: {}, result: { ok: true, relativePath: "src/a.js", contentHash: "old", content: "old excerpt" } });
+    expect(JSON.parse(collector.buildHandoffDigest({ validateFile: () => false }).text).files).toEqual([]);
+  });
   it("deduplicates file reads, preserves hashes, captures search pointers, and caps the digest", () => {
     const collector = createExploreEvidenceCollector({ maxFiles: 4, maxExcerptChars: 120, maxTotalChars: 240 });
     collector.recordToolResult({
@@ -116,5 +131,32 @@ describe("structured observation compaction", () => {
       originalChars: oldResult.length,
       preview: expect.any(String),
     });
+  });
+
+  it("compacts oversized recent tool batches while retaining every ordered tool pair", () => {
+    const messages = [
+      { role: "assistant", tool_calls: [{ id: "a", function: { name: "read_file", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "a", content: "A".repeat(400) },
+      { role: "assistant", tool_calls: [{ id: "b", function: { name: "read_file", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "b", content: "B".repeat(400) },
+    ];
+    const result = compactObservationHistory(messages, { keepRecentTurns: 2, maxAgedChars: 40, maxTotalHistoryChars: 230 });
+    expect(result.totalChars).toBeLessThanOrEqual(230);
+    expect(result.overBudget).toBe(false);
+    expect(result.messages.filter((message) => message.role === "assistant" && message.tool_calls).map((message) => message.tool_calls[0].id)).toEqual(["a", "b"]);
+    expect(result.messages.filter((message) => message.role === "tool").map((message) => message.tool_call_id)).toEqual(["a", "b"]);
+    expect(result.messages.map((message) => message.role)).toEqual(["assistant", "tool", "assistant", "tool"]);
+  });
+
+  it("reports irreducible history over budget without dropping tool-call pairs", () => {
+    const messages = [
+      { role: "assistant", tool_calls: [{ id: "large-call", function: { name: "read_file", arguments: "x".repeat(300) } }] },
+      { role: "tool", tool_call_id: "large-call", content: "small" },
+    ];
+    const result = compactObservationHistory(messages, { maxTotalHistoryChars: 20 });
+    expect(result.overBudget).toBe(true);
+    expect(result.totalChars).toBeGreaterThan(result.maxTotalHistoryChars);
+    expect(result.messages[0].tool_calls[0].id).toBe("large-call");
+    expect(result.messages[1].tool_call_id).toBe("large-call");
   });
 });

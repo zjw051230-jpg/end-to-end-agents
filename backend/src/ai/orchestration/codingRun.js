@@ -1,7 +1,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { resolveTarget, createWorkspaceManager } = require("../workspace");
-const { createToolRuntime, computeWorkspacePatchState, getGitDiff } = require("../tools");
+const { createToolRuntime, computeWorkspacePatchState, getGitDiff, computeContentHash } = require("../tools");
 const { assertPathInWorkspace } = require("../workspace/workspacePolicy");
 const { resolveVerificationProfiles } = require("../verification");
 const { runVerificationAsync } = require("../verification/verifier");
@@ -36,15 +37,16 @@ function createCodingRunExecutor({
     let receiptForMemory;
     let repairRoundsForMemory = 0;
     let memoryRecorded = false;
-    const recordLesson = (status, failureReason, error) => {
+    const recordLesson = (status, errorCode = null) => {
       if (memoryRecorded || request.memoryEnabled !== true || !lessonMemoryStore) return;
       memoryRecorded = true;
       try {
         const input = {
           runId, targetId: target?.targetId || target?.kind || request.metadata?.targetId,
+          scopeKey: memoryScopeKey(target),
           requirement: request.requirement, status,
-          changedFiles: patchStateForMemory?.changedFiles || [], repairRounds: repairRoundsForMemory || context.repairRounds || 0,
-          failureReason, error, verificationReceipt: receiptForMemory,
+          changedFiles: patchStateForMemory?.publicChangedFiles || [], repairRounds: repairRoundsForMemory || context.repairRounds || 0,
+          errorCode, verificationReceipt: receiptForMemory,
         };
         const result = typeof lessonMemoryStore.distillRunLesson === "function"
           ? lessonMemoryStore.distillRunLesson(input)
@@ -102,7 +104,7 @@ function createCodingRunExecutor({
       let priorLessons = "";
       if (request.memoryEnabled === true && lessonMemoryStore?.retrieveRelevantLessons) {
         try {
-          const retrieved = await lessonMemoryStore.retrieveRelevantLessons({ targetId: target.targetId || target.kind, query: request.requirement, limit: 3, maxChars: 1200 });
+          const retrieved = await lessonMemoryStore.retrieveRelevantLessons({ targetId: target.targetId || target.kind, scopeKey: memoryScopeKey(target), query: request.requirement, limit: 3, maxChars: 1200 });
           if (retrieved?.digestText) priorLessons = `Prior Scoped Lessons (advisory):\n${retrieved.digestText}`;
         } catch { /* Optional memory read failures are ignored. */ }
       }
@@ -140,10 +142,15 @@ function createCodingRunExecutor({
       if (signal?.aborted || exploration.status === "cancelled") return { status: "cancelled" };
       if (exploration.status !== "completed") {
         const failed = failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration);
-        recordLesson(failed.status, failed.reason, { code: failed.errorCode });
+        recordLesson(failed.status, failed.errorCode);
         return failed;
       }
-      const handoff = exploreCollector.buildHandoffDigest();
+      const handoff = exploreCollector.buildHandoffDigest({ validateFile: (entry) => {
+        try {
+          const checked = assertPathInWorkspace({ workspaceRoot, relativePath: entry.relativePath, mode: "read", policy });
+          return computeContentHash(fs.readFileSync(checked.absolutePath, "utf8")) === entry.contentHash;
+        } catch { return false; }
+      } });
 
       let plan = parseAgentPlan(exploration.content, request.requirement);
       writeArtifact("plan.json", plan);
@@ -220,11 +227,11 @@ function createCodingRunExecutor({
       if (signal?.aborted || result.status === "cancelled") return { status: "cancelled" };
 
       patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
-      patchStateForMemory = patchState;
       repairRoundsForMemory = budget.snapshot().repairRounds;
       const verificationReceipt = codingRuntime.getLatestVerificationReceipt();
       receiptForMemory = verificationReceipt;
       const publicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState });
+      patchStateForMemory = { publicChangedFiles: publicPatch.changedFiles };
       writeArtifact("patch.diff", publicPatch.patchText);
       writeArtifact("verification.json", {
         baselineReceipt,
@@ -258,19 +265,19 @@ function createCodingRunExecutor({
           error: { code: "AGENT_LOOP_STALLED", reason: result.reason, detail: result.detail },
           evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
         });
-        recordLesson("stalled", result.reason, { code: "AGENT_LOOP_STALLED" });
+        recordLesson("stalled", "AGENT_LOOP_STALLED");
         return { ...result, patchState };
       }
       const failed = failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The bounded coding loop did not verify successfully", {
         ...result,
         evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
       });
-      recordLesson(failed.status, failed.reason, { code: failed.errorCode });
+      recordLesson(failed.status, failed.errorCode);
       return failed;
     } catch (error) {
       if (signal?.aborted || error?.code === "RUN_CANCELLED") return { status: "cancelled" };
       const failed = failRun(emit, error?.code || "RUN_EXECUTION_FAILED", error?.message || String(error), { details: error?.details });
-      recordLesson(failed.status, failed.reason, { code: failed.errorCode });
+      recordLesson(failed.status, failed.errorCode);
       return failed;
     }
   };
@@ -332,6 +339,14 @@ function visibleChangedFiles(workspaceRoot, changedFiles, policy) {
   });
 }
 
+function memoryScopeKey(target) {
+  if (!target || typeof target !== "object") return "unknown:unknown";
+  const origin = target.kind === "external_repo" ? target.repoPath || target.sourcePath : target.fixturePath;
+  let canonicalOrigin = String(origin || "");
+  try { canonicalOrigin = fs.realpathSync(canonicalOrigin); } catch { canonicalOrigin = path.resolve(canonicalOrigin || "."); }
+  return `${target.kind || "target"}:${crypto.createHash("sha256").update(canonicalOrigin).digest("hex")}`;
+}
+
 function buildPublicPatchView({ workspaceRoot, baseCommit, policy, patchState } = {}) {
   const diff = getGitDiff({ workspaceRoot, baseCommit, policy, maxLines: Number.MAX_SAFE_INTEGER });
   const counts = { additions: 0, deletions: 0 };
@@ -353,4 +368,4 @@ function sanitizeChecklist(checklist, workspaceRoot, policy) {
   return { ...checklist, changedFiles: visibleChangedFiles(workspaceRoot, checklist.changedFiles || [], policy) };
 }
 
-module.exports = { createCodingRunExecutor, parseAgentPlan, buildPublicPatchView };
+module.exports = { createCodingRunExecutor, parseAgentPlan, buildPublicPatchView, memoryScopeKey };

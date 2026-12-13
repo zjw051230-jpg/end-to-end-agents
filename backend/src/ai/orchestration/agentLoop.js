@@ -41,6 +41,14 @@ async function runBoundedAgentLoop({
       && budget.limits.maxExploreTurns > 1
       && allowance.snapshot.exploreTurns + 1 >= budget.limits.maxExploreTurns;
     const compaction = compactObservationHistory(messages, compactionOptions);
+    if (compaction.overBudget) {
+      return {
+        status: "failed",
+        errorCode: "OBSERVATION_HISTORY_BUDGET_EXCEEDED",
+        reason: `Observation history remains over budget (${compaction.totalChars}/${compaction.maxTotalHistoryChars} characters) after compacting tool responses.`,
+        turns,
+      };
+    }
     const preparedMessages = [
       { role: "system", content: SYSTEM_PREFIX },
       ...compaction.messages,
@@ -62,6 +70,9 @@ async function runBoundedAgentLoop({
       latencyMs: turn?.latencyMs ?? turn?.usage?.latencyMs ?? (Date.now() - modelStartedAt),
       compactedObservations: compaction.compactedCount,
       compactionSavedChars: compaction.savedChars,
+      compactionOverBudget: compaction.overBudget,
+      compactionTotalChars: compaction.totalChars,
+      compactionMaxTotalHistoryChars: compaction.maxTotalHistoryChars,
     });
 
     const assistantMessage = turn?.assistantMessage || { role: "assistant", content: "" };
@@ -188,6 +199,7 @@ async function runBoundedAgentLoop({
         toolCallId,
         summary: successfulFinishChecklist ? "Host checklist passed" : resultSummary(result),
         status: result?.ok === false || result?.passed === false ? "failed" : "completed",
+        errorCode: result?.error?.code || result?.errorCode || null,
         phase,
         durationMs,
       });

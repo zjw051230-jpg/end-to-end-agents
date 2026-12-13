@@ -60,7 +60,6 @@ function compactObservationHistory(messages, {
     if (messages[index]?.role === "assistant") assistantIndexes.push(index);
   }
   const recentStart = recentTurnStart(messages.length, assistantIndexes, keepRecentTurns);
-  const latestTwoStart = recentTurnStart(messages.length, assistantIndexes, 2);
   const originals = new Map();
   const output = messages.slice();
 
@@ -75,21 +74,18 @@ function compactObservationHistory(messages, {
     output[index] = { ...message, content: compacted };
   }
 
-  if (toolMessageChars(output) > maxTotalHistoryChars) {
-    const tightenedPreviewChars = Math.min(maxAgedChars, 200);
-    for (let index = 0; index < messages.length && toolMessageChars(output) > maxTotalHistoryChars; index += 1) {
-      const message = messages[index];
-      if (!message || typeof message !== "object" || message.role !== "tool" || index >= latestTwoStart) continue;
-      const originalContent = originals.get(index) ?? contentText(message.content);
-      const currentContent = contentText(output[index].content);
-      if (currentContent === originalContent && originalContent.length <= maxAgedChars) {
-        originals.set(index, originalContent);
-      }
-      const compacted = compactToolContent(message, originalContent, tightenedPreviewChars);
-      if (compacted.length >= currentContent.length || compacted === currentContent) continue;
-      if (!originals.has(index)) originals.set(index, originalContent);
-      output[index] = { ...message, content: compacted };
-    }
+  // Recent batches can themselves exceed the history budget. Compact every tool
+  // response in place, including recent ones, while retaining all call messages
+  // and their ordered response IDs.
+  const toolIndexes = messages.map((message, index) => message?.role === "tool" ? index : -1).filter((index) => index >= 0)
+    .sort((left, right) => contentText(output[right].content).length - contentText(output[left].content).length);
+  for (const index of toolIndexes) {
+    if (historyChars(output) <= maxTotalHistoryChars) break;
+    const message = messages[index];
+    const originalContent = originals.get(index) ?? contentText(message.content);
+    if (!originals.has(index)) originals.set(index, originalContent);
+    const compacted = compactToolContent(message, originalContent, 0);
+    if (compacted.length < contentText(output[index].content).length) output[index] = { ...message, content: compacted };
   }
 
   let compactedCount = 0;
@@ -100,7 +96,8 @@ function compactObservationHistory(messages, {
     compactedCount += 1;
     savedChars += originalContent.length - finalContent.length;
   }
-  return { messages: output, compactedCount, savedChars };
+  const totalChars = historyChars(output);
+  return { messages: output, compactedCount, savedChars, overBudget: totalChars > maxTotalHistoryChars, totalChars, maxTotalHistoryChars };
 }
 
 function recentTurnStart(messageCount, assistantIndexes, keepRecentTurns) {
@@ -116,6 +113,11 @@ function contentText(content) {
 
 function toolMessageChars(messages) {
   return messages.reduce((total, message) => total + (message?.role === "tool" ? contentText(message.content).length : 0), 0);
+}
+
+function historyChars(messages) {
+  return messages.reduce((total, message) => total + contentText(message?.content).length
+    + (Array.isArray(message?.tool_calls) ? JSON.stringify(message.tool_calls).length : 0), 0);
 }
 
 function compactToolContent(message, originalContent, previewLimit) {

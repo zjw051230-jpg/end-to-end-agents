@@ -11,9 +11,16 @@ function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 1800,
     if (toolName === "read_file" && result?.ok === true && typeof result.relativePath === "string" && result.relativePath) {
       const relativePath = result.relativePath;
       let entry = files.get(relativePath);
+      const nextHash = result.contentHash ?? null;
+      if (entry && result.contentHash !== undefined && entry.contentHash !== result.contentHash) {
+        entry.contentHash = result.contentHash;
+        entry.totalLines = result.totalLines ?? null;
+        entry.ranges = [];
+        entry.excerpt = "";
+      }
       if (!entry) {
         if (files.size >= maxFiles) return;
-        entry = { relativePath, contentHash: result.contentHash ?? null, totalLines: result.totalLines ?? null, ranges: [], excerpt: "" };
+        entry = { relativePath, contentHash: nextHash, totalLines: result.totalLines ?? null, ranges: [], excerpt: "" };
         files.set(relativePath, entry);
       }
 
@@ -57,8 +64,8 @@ function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 1800,
     };
   }
 
-  function buildHandoffDigest() {
-    const digestFiles = sortedFiles().map((entry) => ({
+  function buildHandoffDigest({ validateFile } = {}) {
+    const digestFiles = sortedFiles().filter((entry) => !validateFile || validateFile(entry) === true).map((entry) => ({
       relativePath: entry.relativePath,
       contentHash: entry.contentHash,
       totalLines: entry.totalLines,

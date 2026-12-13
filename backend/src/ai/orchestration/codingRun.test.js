@@ -190,6 +190,31 @@ describe("bounded coding-verify-repair executor", () => {
     expect(completed.spans.length).toBeGreaterThan(0);
   });
 
+  it("omits explored evidence whose workspace file changed before coding", async () => {
+    let harness;
+    let run;
+    const turns = [
+      toolTurn("read_file", { relativePath: "src/services/issueService.js" }, "stale-evidence-read"),
+      () => {
+        const workspacePath = harness.controller.getRun(run.id).workspace.workspacePath;
+        const filePath = path.join(workspacePath, "src/services/issueService.js");
+        fs.appendFileSync(filePath, "\n// changed after exploration\n");
+        return planTurn("The inspected file changed before coding.");
+      },
+      (request) => {
+        const userMessage = request.messages.find((message) => message.role === "user");
+        const evidence = parseExploredEvidenceDigest(userMessage.content);
+        expect(evidence.files.some((file) => file.relativePath === "src/services/issueService.js")).toBe(false);
+        return toolTurn("run_verification", { profileId: "full" }, "stale-evidence-verification");
+      },
+      toolTurn("finish", {}, "stale-evidence-finish"),
+    ];
+    harness = createHarness(turns);
+    run = harness.controller.startRun({ requirement: "Verify stale exploration evidence is omitted", requirePlanApproval: false, requireDeliveryApproval: false });
+    await harness.controller.waitForIdle(run.id);
+    expect(harness.controller.getRun(run.id).status).toBe("verified");
+  });
+
   it("keeps canonical verification receipts durable when tool observations are truncated and supports on-demand delivery approval", async () => {
     const harness = createHarness(happyTurns(trimmedSearchLine), { maxOutputChars: 48 });
     try {

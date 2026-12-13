@@ -259,7 +259,7 @@ function applyToolEvent(current, type, payload, timestamp, sequence) {
     }
   }
   const identity = explicitIdentity || timeline[existingIndex]?.identity || "event-" + sequence;
-  const summary = compactToolSummary(type, tool, identity, payload, timestamp, timeline[existingIndex]);
+  const summary = compactToolSummary(type, tool, identity, payload, timestamp, timeline[existingIndex], sequence);
   let toolCalls = number(current.usage.toolCalls);
   if (type === "tool.started") {
     toolCalls += 1;
@@ -273,7 +273,7 @@ function applyToolEvent(current, type, payload, timestamp, sequence) {
   return { ...current, usage: { ...current.usage, toolCalls }, timeline };
 }
 
-function compactToolSummary(type, tool, identity, payload, timestamp, previous = {}) {
+function compactToolSummary(type, tool, identity, payload, timestamp, previous = {}, sequence) {
   const startedAt = type === "tool.started"
     ? payload.startedAt ?? timestamp
     : previous.startedAt ?? payload.startedAt ?? timestamp;
@@ -286,6 +286,7 @@ function compactToolSummary(type, tool, identity, payload, timestamp, previous =
     tool,
     status: type === "tool.started" ? "started" : "completed",
     timestamp,
+    seq: previous.seq ?? sequence,
     phase: payload.phase ?? previous.phase ?? "coding",
     startedAt,
     durationMs: number(payload.durationMs, durationFallback),
