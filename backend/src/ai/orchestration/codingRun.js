@@ -1,0 +1,268 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const { resolveTarget, createWorkspaceManager } = require("../workspace");
+const { createToolRuntime, computeWorkspacePatchState } = require("../tools");
+const { resolveVerificationProfiles, runVerification, evaluatePreCompletionChecklist } = require("../verification");
+const { createModelClient, stripThinkTags } = require("../model");
+const { buildCompactRepoMap } = require("../context/repoMap");
+const { buildTaskSpec, buildExecutionPolicy } = require("./executionPolicy");
+const { createRunBudget, DEFAULT_RUN_BUDGETS } = require("./runBudget");
+const { createLoopDetector } = require("./loopDetector");
+const { runBoundedAgentLoop } = require("./agentLoop");
+
+function createCodingRunExecutor({
+  config = {},
+  workspaceManager,
+  modelClient,
+  profiles,
+  budgets = {},
+  targetResolver = resolveTarget,
+  nowImpl,
+} = {}) {
+  const manager = workspaceManager || createWorkspaceManager({ projectRoot: config.projectRoot });
+  const client = modelClient || createModelClient({ config });
+
+  return async function executeRun(context) {
+    const { runId, request = {}, signal, emit = () => {}, writeArtifact = () => null, waitForApproval } = context;
+    let workspace;
+    try {
+      if (signal?.aborted) return { status: "cancelled" };
+      const target = targetResolver({ config, projectRoot: config.projectRoot, explicitTargetPath: request.targetPath });
+      workspace = await manager.prepareWorkspace({ runId, target });
+      const workspaceRoot = workspace.workspacePath;
+      protectOwnershipMarker(workspaceRoot, workspace.ownershipMarker);
+      const profileSet = profiles || resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
+      const budget = createRunBudget({ ...budgets, ...(nowImpl ? { nowImpl } : {}) });
+      const execution = buildExecutionPolicy({
+        workspace,
+        targetKind: target.targetId || target.kind,
+        writablePrefixes: request.writablePrefixes,
+        verificationProfiles: profileSet,
+        budgets: { ...DEFAULT_RUN_BUDGETS, ...budgets },
+      });
+      const policy = execution.workspacePolicy;
+      if (workspace.ownershipMarker) policy.forbiddenSegments.add(workspace.ownershipMarker);
+
+      emit("workspace.ready", {
+        workspace: {
+          id: runId,
+          targetId: target.targetId,
+          targetKind: target.kind,
+          workspacePath: workspaceRoot,
+          baseCommit: workspace.baseCommit,
+        },
+      });
+
+      const baselineReceipt = runVerification({
+        workspaceRoot,
+        baseCommit: workspace.baseCommit,
+        profileId: "full",
+        profiles: profileSet,
+      });
+      emit("baseline.completed", { receipt: baselineReceipt });
+      if (signal?.aborted) return { status: "cancelled" };
+
+      const taskSpec = buildTaskSpec({
+        requirement: request.requirement,
+        acceptanceCriteria: request.acceptanceCriteria || [],
+        constraints: request.constraints || [],
+        skillHints: request.skillHints || [],
+      });
+      const repoMap = buildCompactRepoMap({ workspaceRoot, policy, maxChars: request.repoMapMaxChars || 4000 });
+      const exploreRuntime = createToolRuntime({
+        workspaceRoot,
+        baseCommit: workspace.baseCommit,
+        policy,
+        profiles: profileSet,
+        mode: "explore",
+      });
+      const exploreMessages = [{
+        role: "user",
+        content: [
+          "Explore this real isolated repository and return an evidence-based AgentPlan as JSON with summary, steps, candidateFiles, verificationStrategy, and risks.",
+          "Do not make changes during exploration. Skill hints are advisory and may be empty.",
+          `TaskSpec:\n${JSON.stringify(taskSpec)}`,
+          `Compact repository map:\n${repoMap.text}`,
+          `Baseline verification:\n${JSON.stringify(baselineReceipt)}`,
+        ].join("\n\n"),
+      }];
+      const loopDetector = createLoopDetector();
+      const exploration = await runBoundedAgentLoop({
+        phase: "explore",
+        messages: exploreMessages,
+        modelClient: client,
+        toolRuntime: exploreRuntime,
+        budget,
+        loopDetector,
+        emit,
+        signal,
+      });
+      if (signal?.aborted || exploration.status === "cancelled") return { status: "cancelled" };
+      if (exploration.status !== "completed") {
+        return failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration);
+      }
+
+      let plan = parseAgentPlan(exploration.content, request.requirement);
+      writeArtifact("plan.json", plan);
+      emit("plan.created", { plan });
+
+      if (request.requirePlanApproval !== false && typeof waitForApproval === "function") {
+        const approval = await waitForApproval("plan", { summary: plan.summary });
+        if (signal?.aborted || approval?.decision === "reject") return { status: signal?.aborted ? "cancelled" : "rejected" };
+        if (approval?.editedPlan !== undefined) {
+          plan = normalizePlan(approval.editedPlan, request.requirement);
+          writeArtifact("plan.json", plan);
+          emit("plan.created", { plan });
+        }
+      }
+      if (signal?.aborted) return { status: "cancelled" };
+
+      let patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+      loopDetector.recordPatchHash(patchState.patchHash);
+      const codingRuntime = createToolRuntime({
+        workspaceRoot,
+        baseCommit: workspace.baseCommit,
+        policy,
+        profiles: profileSet,
+        mode: "coding",
+      });
+      const codingMessages = [{
+        role: "user",
+        content: [
+          "Implement the task using the isolated workspace tools. Read current files and hashes before editing.",
+          "Run only registered verification profiles. Before finishing, pass the host pre-completion checklist.",
+          `TaskSpec:\n${JSON.stringify(taskSpec)}`,
+          `Evidence-based plan:\n${JSON.stringify(plan)}`,
+          `Registered verification profiles: ${profileSet.map((profile) => profile.id).join(", ")}`,
+        ].join("\n\n"),
+      }];
+      const verifyBeforeFinish = () => {
+        const checklist = evaluatePreCompletionChecklist({
+          workspaceRoot,
+          baseCommit: workspace.baseCommit,
+          policy,
+          baselineReceipt,
+          latestVerificationReceipt: codingRuntime.getLatestVerificationReceipt(),
+        });
+        return { ...checklist, receipt: codingRuntime.getLatestVerificationReceipt() };
+      };
+      const onMutation = () => {
+        patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+        emit("patch.updated", {
+          patchHash: patchState.patchHash,
+          changedFiles: patchState.changedFiles,
+          additions: patchState.additions,
+          deletions: patchState.deletions,
+        });
+        const loopDetection = loopDetector.recordPatchHash(patchState.patchHash);
+        return { patchState, loopDetection };
+      };
+
+      const result = await runBoundedAgentLoop({
+        phase: "coding",
+        messages: codingMessages,
+        modelClient: client,
+        toolRuntime: codingRuntime,
+        budget,
+        loopDetector,
+        emit,
+        signal,
+        verifyBeforeFinish,
+        onMutation,
+        verificationProfileIds: ["full"],
+      });
+      if (signal?.aborted || result.status === "cancelled") return { status: "cancelled" };
+
+      patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+      const verificationReceipt = codingRuntime.getLatestVerificationReceipt();
+      writeArtifact("patch.diff", patchState.patchText);
+      writeArtifact("verification.json", {
+        baselineReceipt,
+        verificationReceipt,
+        checklist: result.checklist || null,
+        budget: budget.snapshot(),
+      });
+
+      if (result.status === "verified") {
+        const summary = result.summary || plan.summary || taskSpec.requirement;
+        emit("run.verified", {
+          verificationReceipt: result.receipt || verificationReceipt,
+          patchSummary: {
+            patchHash: patchState.patchHash,
+            changedFiles: patchState.changedFiles,
+            additions: patchState.additions,
+            deletions: patchState.deletions,
+          },
+          checklist: result.checklist,
+          summary,
+        });
+        if (request.requireDeliveryApproval === true && typeof waitForApproval === "function") {
+          const approval = await waitForApproval("delivery", { patchHash: patchState.patchHash, summary });
+          if (signal?.aborted || approval?.decision === "reject") return { status: signal?.aborted ? "cancelled" : "rejected" };
+        }
+        return { status: "verified", patchState, verificationReceipt, checklist: result.checklist, budget: budget.snapshot() };
+      }
+      if (result.status === "stalled") {
+        emit("run.stalled", {
+          error: { code: "AGENT_LOOP_STALLED", reason: result.reason, detail: result.detail },
+          evidence: { patchHash: patchState.patchHash, changedFiles: patchState.changedFiles, budget: budget.snapshot() },
+        });
+        return { ...result, patchState };
+      }
+      return failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The bounded coding loop did not verify successfully", {
+        ...result,
+        evidence: { patchHash: patchState.patchHash, changedFiles: patchState.changedFiles, budget: budget.snapshot() },
+      });
+    } catch (error) {
+      if (signal?.aborted || error?.code === "RUN_CANCELLED") return { status: "cancelled" };
+      return failRun(emit, error?.code || "RUN_EXECUTION_FAILED", error?.message || String(error), { details: error?.details });
+    }
+  };
+}
+
+function parseAgentPlan(text, requirement = "") {
+  const normalized = stripThinkTags(text || "");
+  const candidates = [normalized.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")];
+  const first = normalized.indexOf("{");
+  const last = normalized.lastIndexOf("}");
+  if (first >= 0 && last > first) candidates.push(normalized.slice(first, last + 1));
+  for (const candidate of candidates) {
+    try { return normalizePlan(JSON.parse(candidate), requirement); } catch { /* use a readable fallback plan */ }
+  }
+  return normalizePlan({ summary: normalized || `Plan to implement: ${requirement}`, steps: [], candidateFiles: [], verificationStrategy: ["full"], risks: [] }, requirement);
+}
+
+function normalizePlan(value, requirement = "") {
+  let plan = value;
+  if (typeof plan === "string") {
+    try { plan = JSON.parse(plan); } catch { plan = { summary: plan }; }
+  }
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) plan = {};
+  const strings = (items) => Array.isArray(items)
+    ? items.map((item) => typeof item === "string" ? item : item && typeof item === "object" ? JSON.stringify(item) : "").filter(Boolean)
+    : [];
+  return {
+    summary: String(plan.summary || plan.content || `Implement: ${requirement}`).slice(0, 1200),
+    steps: strings(plan.steps),
+    candidateFiles: strings(plan.candidateFiles),
+    verificationStrategy: strings(plan.verificationStrategy).length ? strings(plan.verificationStrategy) : ["full"],
+    risks: strings(plan.risks),
+  };
+}
+
+function failRun(emit, code, message, details) {
+  const error = { code, message: String(message || "Run failed").slice(0, 1000) };
+  if (details !== undefined) error.details = details;
+  emit("run.failed", { error });
+  return { status: "failed", errorCode: code, reason: error.message, details };
+}
+
+function protectOwnershipMarker(workspaceRoot, ownershipMarker) {
+  if (typeof ownershipMarker !== "string" || !/^[A-Za-z0-9._-]+$/.test(ownershipMarker)) return;
+  const excludePath = path.join(workspaceRoot, ".git", "info", "exclude");
+  const existing = fs.readFileSync(excludePath, "utf8");
+  if (existing.split(/\r?\n/).includes(ownershipMarker)) return;
+  fs.appendFileSync(excludePath, `${existing && !existing.endsWith("\n") ? "\n" : ""}${ownershipMarker}\n`, "utf8");
+}
+
+module.exports = { createCodingRunExecutor, parseAgentPlan };

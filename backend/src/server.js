@@ -4,12 +4,14 @@ const path = require("node:path");
 const { getConfig } = require("./config");
 const { TaskStore } = require("./runtime/taskStore");
 const { createRunController } = require("./runtime/runController");
+const { createCodingRunExecutor } = require("./ai/orchestration/codingRun");
 const { createAiRouter } = require("./routes/aiRoutes");
 
 const config = getConfig();
 const app = express();
 const taskStore = new TaskStore(config.projectRoot);
-const runController = createRunController({ projectRoot: config.projectRoot });
+const executeRun = createCodingRunExecutor({ config });
+const runController = createRunController({ projectRoot: config.projectRoot, executeRun });
 runController.recoverInterruptedRuns();
 
 app.use(cors());
