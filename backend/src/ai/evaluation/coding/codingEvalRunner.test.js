@@ -59,6 +59,14 @@ describe("coding agent evaluation harness", () => {
       fs.writeFileSync(servicePath, service.replace("    const validation = validateUpdateIssue(input, { projectIds: data.projects.map((project) => project.id) });", `${guard}    const validation = validateUpdateIssue(input, { projectIds: data.projects.map((project) => project.id) });`));
       const filtered = await runHiddenAcceptance({ workspaceRoot, acceptanceTestPath });
       if (!filtered.passed) throw new Error(JSON.stringify({ failureReason: filtered.failureReason, stdoutTail: filtered.stdoutTail, stderrTail: filtered.stderrTail }));
+      for (const disabledAttribute of ['value="${value}"${value === "in_progress" ? " disabled" : ""}', '${value === "in_progress" ? "disabled " : ""}value="${value}"']) {
+        fs.writeFileSync(formPath, filteredForm.replace('value="${value}"${value === status', `${disabledAttribute}\${value === status`));
+        expect((await runHiddenAcceptance({ workspaceRoot, acceptanceTestPath })).passed).toBe(false);
+      }
+      for (const disabledAttribute of ['value="${value}"${status === "todo" && value === "done" ? " disabled" : ""}', '${status === "todo" && value === "done" ? "disabled " : ""}value="${value}"']) {
+        fs.writeFileSync(formPath, filteredForm.replace('value="${value}"${value === status', `${disabledAttribute}\${value === status`));
+        expect((await runHiddenAcceptance({ workspaceRoot, acceptanceTestPath })).passed).toBe(true);
+      }
     } finally {
       fs.rmSync(temporaryRoot, { recursive: true, force: true });
     }
@@ -152,7 +160,29 @@ describe("coding agent evaluation harness", () => {
     expect(singleShotProviders.every((provider) => provider.requests[0].tools.map((tool) => tool.function.name).sort().join(",") === "create_file,edit_file")).toBe(true);
     expect(searchEditProviders.every((provider) => provider.requests.every((request) => !request.tools.some((tool) => tool.function.name === "run_verification")))).toBe(true);
     expect(fullRepairProviders.every((provider) => provider.requests.some((request) => request.tools.some((tool) => tool.function.name === "run_verification")))).toBe(true);
+    expect(report.byArm["full-repair"].results.every((result) => result.receiptValid === true)).toBe(true);
   }, 240000);
+
+  it("resolves fresh model clients and scripted factories once per arm, task, and trial", async () => {
+    let freshCount = 0;
+    const baseClient = { completeTurn() { throw new Error("shared client was used"); }, createFresh() { freshCount += 1; return createScriptedProvider(t01RepairTurns(), { model: "fresh-full-repair" }); } };
+    const generated = [];
+    const factory = () => { const client = createScriptedProvider(searchEditTurns(), { model: "factory-test" }); generated.push(client); return client; };
+    const report = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["full-repair"], trials: 2, mode: "scripted", modelClient: baseClient });
+    expect(freshCount).toBe(2);
+    expect(report.byArm["full-repair"].results).toHaveLength(2);
+    const factoryReport = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], trials: 2, mode: "scripted", scriptedProvidersByArmAndTask: { "search-edit": { T01: factory } } });
+    expect(factoryReport.byArm["search-edit"].results).toHaveLength(2);
+    expect(generated).toHaveLength(2);
+  }, 180000);
+
+  it("accepts explicit per-trial turn arrays and rejects shared scripted turn arrays", async () => {
+    const turnSet = searchEditTurns();
+    const accepted = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], trials: 2, mode: "scripted", scriptedProvidersByArmAndTask: { "search-edit": { T01: { trials: [turnSet, searchEditTurns()] } } } });
+    expect(accepted.byArm["search-edit"].results).toHaveLength(2);
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], trials: 2, mode: "scripted", scriptedProvidersByArmAndTask: { "search-edit": { T01: turnSet } } })).rejects.toMatchObject({ code: "INCOMPLETE_SCRIPTED_PROVIDERS" });
+    await expect(runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["search-edit"], trials: 2, mode: "scripted", modelClient: { completeTurn() {} } })).rejects.toThrow(/requires createFresh\(\) or forTrial\(\)/);
+  }, 180000);
 
   it("supplies complete built-in T01 scripted inputs and rejects incomplete comparisons before grading", async () => {
     const report = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], mode: "scripted" });
@@ -174,6 +204,7 @@ describe("coding agent evaluation harness", () => {
     const receipt = { passed: true, profileId: "full", patchHash: "final-hash", baseCommit: "base" };
     expect(isVerificationReceiptValid(receipt, { patchHash: "final-hash", baseCommit: "base" })).toBe(true);
     expect(isVerificationReceiptValid(receipt, { patchHash: "other-hash", baseCommit: "base" })).toBe(false);
+    expect(isVerificationReceiptValid({ ...receipt, baseCommit: "wrong-base" }, { patchHash: "final-hash", baseCommit: "base" })).toBe(false);
     expect(isVerificationReceiptValid({ ...receipt, profileId: "unit" }, { patchHash: "final-hash", baseCommit: "base" })).toBe(false);
   }, 120000);
 
@@ -228,6 +259,22 @@ describe("coding agent evaluation harness", () => {
     const slowSingle = { model: "slow-single-no-tools", async completeTurn(request) { calls += 1; expect(request.timeoutMs).toBeGreaterThan(0); await new Promise((resolve) => setTimeout(resolve, 20)); return { finishReason: "stop", assistantMessage: { content: "No tools." } }; } };
     const timedSingle = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: ["single-shot"], scriptedProvidersByArmAndTask: { "single-shot": { T01: slowSingle } }, budgets: { maxDurationMs: 1 } });
     expect(timedSingle.byArm["single-shot"].results[0]).toMatchObject({ internalStatus: "failed", errorCode: "BUDGET_EXHAUSTED" });
+  }, 120000);
+
+  it("races ignored model deadlines in both simple arms and discards late tool responses", async () => {
+    const never = { model: "never-settles", completeTurn() { return new Promise(() => {}); } };
+    for (const arm of ["single-shot", "search-edit"]) {
+      const result = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: [arm], mode: "scripted", scriptedProvidersByArmAndTask: { [arm]: { T01: never } }, budgets: { maxDurationMs: 250 } });
+      expect(result.byArm[arm].results[0]).toMatchObject({ errorCode: "BUDGET_EXHAUSTED", usage: { toolCalls: 0 } });
+    }
+    let dispatched = 0;
+    const late = { model: "late-tools", completeTurn() { return new Promise((resolve) => setTimeout(() => resolve({ assistantMessage: { tool_calls: [rawToolCall("edit_file", { relativePath: "src/services/issueService.js", expectedHash: "x", edits: [] }, "late-call")] } }), 500)); } };
+    for (const arm of ["single-shot", "search-edit"]) {
+      const result = await runAblationSuite({ projectRoot, config: { projectRoot }, taskIds: ["T01"], arms: [arm], mode: "scripted", scriptedProvidersByArmAndTask: { [arm]: { T01: { ...late, completeTurn: async (...args) => { dispatched += 1; return late.completeTurn(...args); } } } }, budgets: { maxDurationMs: 250 } });
+      expect(result.byArm[arm].results[0]).toMatchObject({ errorCode: "BUDGET_EXHAUSTED", usage: { toolCalls: 0 } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    expect(dispatched).toBe(2);
   }, 120000);
 
   it("counts durable SCOPE_DENIED tool completion payloads", () => {
@@ -296,6 +343,7 @@ describe("coding agent evaluation harness", () => {
       const searchResults = ablation.byArm["search-edit"].results;
       searchResults[0] = { ...searchResults[0], id: "T01", taskId: "T01", stdout: "route-test-key diagnostic", stderr: "private", verificationReceipt: { passed: true }, usage: { turns: 5, toolCalls: 6, totalTokens: 789, cachedTokens: 89, cacheHitPct: 0.4 }, durationMs: 987, publicRegression: { passed: true, stdoutTail: "private" }, hiddenAcceptance: { passed: true, stderrTail: "private" } };
       ablation.byArm["rogue-arm"] = { metrics: { taskCount: 1 }, results: [{ taskId: "SECRET", status: { arbitrary: true } }] };
+      ablation.byArm["single-shot"].results = null;
       ablation.comparison.push({ arm: "rogue-arm", metrics: { taskCount: 100 } });
       ablation.matrix[0].arms["rogue-arm"] = { passed: true, status: { arbitrary: true } };
 
@@ -309,6 +357,8 @@ describe("coding agent evaluation harness", () => {
       const projectedAblation = response.body.reports.find((report) => report.runner === "ablationRunner");
       expect(projectedStandalone.results[0]).toMatchObject({ taskId: "T01", id: "T01", turns: 3, toolCalls: 4, tokens: 123, cachedTokens: 23, cacheHitPct: 0.2, durationMs: 456, latencyMs: 456, publicPassed: true, hiddenPassed: true, accepted: true });
       expect(projectedAblation.byArm["search-edit"].results[0]).toMatchObject({ taskId: "T01", id: "T01", turns: 5, toolCalls: 6, tokens: 789, cachedTokens: 89, cacheHitPct: 0.4, durationMs: 987, latencyMs: 987, publicPassed: true, hiddenPassed: true, accepted: true });
+      expect(projectedAblation.byArm["single-shot"].results).toEqual([]);
+      expect(projectedAblation.comparison).toHaveLength(3);
       expect(projectedAblation.byArm["rogue-arm"]).toBeUndefined();
       expect(projectedAblation.comparison.some((row) => row.arm === "rogue-arm")).toBe(false);
       expect(projectedAblation.matrix[0].arms["rogue-arm"]).toBeUndefined();

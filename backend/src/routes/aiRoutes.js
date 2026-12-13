@@ -552,6 +552,7 @@ function projectMetrics(metrics, secrets = []) {
 }
 
 function projectResults(results = [], secrets = []) {
+  if (!Array.isArray(results)) return [];
   return results.filter((result) => result && typeof result === "object" && !Array.isArray(result)).map((result) => {
     const output = projectTypedFields(result,
       ["title", "category", "status", "internalStatus", "errorCode"],
@@ -594,7 +595,7 @@ function projectEvalReport(report, fileName, secrets = []) {
   for (const key of ["arms", "taskIds"]) if (Array.isArray(report[key])) projected[key] = report[key].filter((item) => typeof item === "string" && (key !== "arms" || SUPPORTED_ABLATION_ARMS.includes(item))).map((item) => safeString(item, secrets)).filter(Boolean);
   if (Array.isArray(report.comparison)) projected.comparison = report.comparison.filter((row) => row && SUPPORTED_ABLATION_ARMS.includes(row.arm)).map((row) => ({ arm: row.arm, metrics: projectMetrics(row.metrics, secrets) }));
   if (Array.isArray(report.matrix)) projected.matrix = report.matrix.filter((row) => row && typeof row === "object").map((row) => ({ ...projectTypedFields(row, ["taskId", "title", "status"], [], [], secrets), arms: row.arms && typeof row.arms === "object" ? Object.fromEntries(Object.entries(row.arms).filter(([arm]) => SUPPORTED_ABLATION_ARMS.includes(arm)).map(([arm, cell]) => [arm, projectTypedFields(cell, ["status"], ["repairRounds", "turns", "totalTokens", "durationMs"], ["passed", "verified", "accepted"], secrets)])) : {} }));
-  if (report.byArm && typeof report.byArm === "object") projected.byArm = Object.fromEntries(Object.entries(report.byArm).filter(([arm, suite]) => SUPPORTED_ABLATION_ARMS.includes(arm) && suite && typeof suite === "object").map(([arm, suite]) => [arm, { metrics: projectMetrics(suite.metrics, secrets), results: projectResults(suite.results, secrets) }]));
+  if (report.byArm && typeof report.byArm === "object" && !Array.isArray(report.byArm)) projected.byArm = Object.fromEntries(Object.entries(report.byArm).filter(([arm, suite]) => SUPPORTED_ABLATION_ARMS.includes(arm) && suite && typeof suite === "object" && !Array.isArray(suite)).map(([arm, suite]) => [arm, { metrics: projectMetrics(suite.metrics, secrets), results: projectResults(suite.results, secrets) }]));
   if (Array.isArray(report.results)) projected.results = projectResults(report.results, secrets);
   return projected;
 }

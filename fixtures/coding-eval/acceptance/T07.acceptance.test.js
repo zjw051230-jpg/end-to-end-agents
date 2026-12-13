@@ -76,8 +76,10 @@ test("status selectors enforce the task manifest transition table", () => {
     const html = issueForm.renderIssueForm([], { status: current });
     const select = html.match(/<select\b[^>]*id=["']issue-status["'][^>]*>[\s\S]*?<\/select>/i)?.[0];
     assert.ok(select, `${current} form must render a status selector`);
-    const enabled = [...select.matchAll(/<option\b([^>]*)value=[\"']([^\"']+)[\"'][^>]*>/gi)]
-      .filter((match) => !/\bdisabled\b/i.test(match[1])).map((match) => match[2]);
+    const enabled = [...select.matchAll(/<option\b([^>]*)>/gi)]
+      .filter((match) => !/\bdisabled\b/i.test(match[1]))
+      .map((match) => match[1].match(/\bvalue=[\"']([^\"']+)[\"']/i)?.[1])
+      .filter(Boolean);
     const allowed = new Set([current, ...next]);
     assert.ok(next.every((status) => enabled.includes(status)), `${current} must allow ${next.join(", ")}`);
     assert.ok(enabled.every((status) => allowed.has(status)), `${current} must not expose illegal options: ${JSON.stringify(enabled)}`);
