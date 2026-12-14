@@ -41,6 +41,7 @@ function createAiRouter({ config, taskStore, runController } = {}) {
     res.json({
       repoPath: config.conduitRepoPath,
       targetRepoPath: config.targetRepoPath || config.conduitRepoPath,
+      targetRepoExplicit: Boolean(config.targetRepoExplicit),
       agentMode: config.agentMode || "legacy",
       llm: {
         provider: resolvedLlm.provider || "openai-compatible",

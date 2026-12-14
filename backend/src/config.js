@@ -18,7 +18,7 @@ function getConfig(env = process.env) {
     targetRepoExplicit: Boolean(env.TARGET_REPO_PATH || env.CONDUIT_REPO_PATH),
     llm: { apiKey, model, baseUrl, provider },
     ark: { apiKey, model, baseUrl },
-    agentMode: String(env.AGENT_MODE || "legacy").toLowerCase(),
+    agentMode: String(env.AGENT_MODE || "autonomous").toLowerCase(),
   };
 }
 

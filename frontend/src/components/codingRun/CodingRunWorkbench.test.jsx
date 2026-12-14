@@ -18,6 +18,7 @@ import { CodingRunWorkbench } from "./CodingRunWorkbench";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
+import { getTargetLabel } from "../../App";
 
 vi.mock("../../lib/apiClient", () => ({
   approveRunGate: vi.fn(),
@@ -97,7 +98,7 @@ describe("CodingRunWorkbench", () => {
     const requirement = screen.getByLabelText("Autonomous requirement");
     const examples = [
       ["搜索忽略大小写", "让 Issue 标题搜索不区分大小写，并补充单元测试"],
-      ["新增任务优先级", "在表单、接口和列表中支持 low / medium / high 优先级"],
+      ["新增任务优先级", "在表单、接口与列表支持 low / medium / high 优先级"],
       ["列表分页与排序", "为任务列表增加分页参数以及按标题或创建时间排序"],
       ["统计排除归档", "汇总统计默认排除已归档任务，并单独返回归档计数"],
     ];
@@ -106,6 +107,10 @@ describe("CodingRunWorkbench", () => {
       fireEvent.click(screen.getByRole("button", { name: title }));
       expect(requirement.value).toBe(text);
     });
+    const selectedStarter = screen.getByRole("button", { name: "统计排除归档" });
+    expect(selectedStarter.classList.contains("selected")).toBe(true);
+    fireEvent.change(requirement, { target: { value: "手动编辑任务" } });
+    expect(selectedStarter.classList.contains("selected")).toBe(false);
 
     const settingsButton = screen.getByRole("button", { name: /运行设置/ });
     expect(settingsButton.getAttribute("aria-expanded")).toBe("false");
@@ -115,6 +120,11 @@ describe("CodingRunWorkbench", () => {
     expect(screen.getByLabelText("目标仓库")).toBeTruthy();
     expect(screen.getByRole("checkbox", { name: "执行前确认计划" }).checked).toBe(true);
     expect(screen.getByRole("checkbox", { name: "提交前确认变更" }).checked).toBe(true);
+  });
+
+  test("uses Patchboard for an implicit target repository label", () => {
+    expect(getTargetLabel({ targetRepoExplicit: false, targetRepoPath: "/workspace/conduit-realworld-example-app" })).toBe("Patchboard");
+    expect(getTargetLabel({ targetRepoPath: "/workspace/demo" })).toBe("demo");
   });
 
   test("returns to the Focus Composer with + 新建任务 from an active run", async () => {

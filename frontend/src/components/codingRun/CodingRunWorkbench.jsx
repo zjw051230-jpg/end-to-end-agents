@@ -250,6 +250,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
+  const [selectedStarter, setSelectedStarter] = useState("");
   const [targetPath, setTargetPath] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [localSection, setLocalSection] = useState("runs");
@@ -593,6 +594,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
     setLoadError("");
     setActionLoading(false);
     setRequirement("");
+    setSelectedStarter("");
     setTab("plan");
     setActiveSection("runs");
     window.requestAnimationFrame(() => requirementRef.current?.focus());
@@ -600,7 +602,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
 
   const starterExamples = [
     { title: "搜索忽略大小写", requirement: "让 Issue 标题搜索不区分大小写，并补充单元测试" },
-    { title: "新增任务优先级", requirement: "在表单、接口和列表中支持 low / medium / high 优先级" },
+    { title: "新增任务优先级", requirement: "在表单、接口与列表支持 low / medium / high 优先级" },
     { title: "列表分页与排序", requirement: "为任务列表增加分页参数以及按标题或创建时间排序" },
     { title: "统计排除归档", requirement: "汇总统计默认排除已归档任务，并单独返回归档计数" },
   ];
@@ -807,7 +809,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
                     id="autonomous-requirement"
                     aria-label="Autonomous requirement"
                     value={requirement}
-                    onChange={(event) => setRequirement(event.target.value)}
+                    onChange={(event) => { setRequirement(event.target.value); setSelectedStarter(""); }}
                     onKeyDown={(event) => {
                       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                         event.preventDefault();
@@ -832,7 +834,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
                 {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
                 <div className="starter-examples" aria-label="任务示例">
                   {starterExamples.map((example) => (
-                    <button key={example.title} type="button" aria-label={example.title} onClick={() => { setRequirement(example.requirement); requirementRef.current?.focus(); }}>
+                    <button key={example.title} type="button" aria-label={example.title} className={selectedStarter === example.title ? "selected" : ""} onClick={() => { setRequirement(example.requirement); setSelectedStarter(example.title); requirementRef.current?.focus(); }}>
                       <strong>{example.title}</strong><span>{example.requirement}</span>
                     </button>
                   ))}

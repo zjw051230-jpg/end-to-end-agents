@@ -33,6 +33,7 @@ describe("getConfig", () => {
     expect(config.targetRepoPath).toBe(path.resolve(config.projectRoot, "../conduit-realworld-example-app"));
     expect(config.targetRepoExplicit).toBe(false);
     expect(config.llm).toEqual({ apiKey: "", model: "", baseUrl: "https://api.minimaxi.com/v1", provider: "minimax" });
-    expect(config.agentMode).toBe("legacy");
+    expect(config.agentMode).toBe("autonomous");
+    expect(getConfig({ AGENT_MODE: "legacy" }).agentMode).toBe("legacy");
   });
 });

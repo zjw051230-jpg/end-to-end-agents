@@ -1974,3 +1974,101 @@ body,
   *::before,
   *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* Focus Studio visual QA fixes */
+.app-topbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  height: 52px;
+  min-height: 52px;
+  padding: 0 20px;
+  gap: 16px;
+}
+.studio-section-nav { align-self: center; }
+.topbar-right {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  white-space: nowrap;
+}
+.topbar-context {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-context span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar-context span[aria-hidden="true"] { flex: 0 0 auto; }
+.workspace-mode-toggle { flex-shrink: 0; white-space: nowrap; }
+
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.settings-toggle {
+  display: inline-flex;
+  width: auto;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.run-start-button {
+  width: auto;
+  min-width: 104px;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  margin-top: 0;
+  padding: 8px 18px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.target-path-field > span { flex-shrink: 0; white-space: nowrap; }
+.starter-examples button.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+
+.eval-dashboard,
+.eval-section,
+.eval-section-heading,
+.eval-section-heading > div,
+.eval-selected-report {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.eval-section-heading { flex-wrap: wrap; }
+.eval-selected-report { overflow: visible; text-overflow: clip; white-space: normal; }
+.eval-table-scroll { width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; box-sizing: border-box; }
+.eval-workbench-content { min-width: 0; max-width: 100%; }
+.eval-workbench-content .eval-report-header { min-width: 0; }
+.eval-report-controls { flex-wrap: nowrap; white-space: nowrap; }
+.eval-report-controls select { width: auto; min-width: 200px; max-width: 280px; }
+.eval-report-controls > label,
+.eval-report-controls .button { flex-shrink: 0; white-space: nowrap; }
+
+@media (max-width: 768px) {
+  .app-topbar { grid-template-columns: minmax(0, 1fr) auto auto; gap: 7px; padding: 0 10px; }
+  .topbar-context { display: none; }
+  .topbar-right { min-width: 0; gap: 0; }
+  .workspace-mode-toggle { max-width: none; padding: 6px 3px; overflow: visible; font-size: 12px; }
+  .eval-workbench-content .eval-report-header { align-items: flex-start; flex-direction: column; }
+  .eval-report-controls { width: 100%; flex-wrap: wrap; gap: 8px; white-space: normal; }
+  .eval-report-controls > label:first-child { width: auto; }
+  .eval-report-controls select { min-width: 0; max-width: none; flex: 1 1 140px; }
+  .eval-report-controls .eval-arm-control { display: flex; width: 100%; flex: 1 1 100%; gap: 8px; align-items: center; }
+  .eval-report-controls .eval-arm-control select { flex: 1 1 auto; }
+}
+@media (max-width: 420px) {
+  .app-topbar { gap: 4px; padding: 0 7px; }
+  .app-brand strong { max-width: 143px; }
+  .workspace-mode-toggle { max-width: none; overflow: visible; font-size: 11px; }
+  .eval-report-controls { gap: 7px; }
+}

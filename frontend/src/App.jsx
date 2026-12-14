@@ -43,6 +43,7 @@ function createEmptyRemoteApproval() {
 }
 
 function getTargetLabel(config) {
+  if (config?.targetRepoExplicit === false) return "Patchboard";
   const target = config?.targetRepoPath || config?.repoPath;
   if (!target) return "Target not configured";
   return String(target).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Target repository";
@@ -294,19 +295,21 @@ function App() {
             ))}
           </nav>
         )}
-        <div className="topbar-context" aria-label="Current target and model">
-          <span title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config)}</span>
-          <span aria-hidden="true">·</span>
-          <span>{getModelLabel(config)}</span>
+        <div className="topbar-right">
+          <div className="topbar-context" aria-label="Current target and model">
+            <span title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config)}</span>
+            <span aria-hidden="true">·</span>
+            <span>{getModelLabel(config)}</span>
+          </div>
+          <button
+            type="button"
+            aria-label={activeWorkspaceView === "autonomous" ? "Legacy Workbench" : "Autonomous Agent"}
+            className="workspace-mode-toggle"
+            onClick={() => setWorkspaceView(activeWorkspaceView === "autonomous" ? "legacy" : "autonomous")}
+          >
+            {activeWorkspaceView === "autonomous" ? "旧版工作台" : "返回新版"}
+          </button>
         </div>
-        <button
-          type="button"
-          aria-label={activeWorkspaceView === "autonomous" ? "Legacy Workbench" : "Autonomous Agent"}
-          className="workspace-mode-toggle"
-          onClick={() => setWorkspaceView(activeWorkspaceView === "autonomous" ? "legacy" : "autonomous")}
-        >
-          {activeWorkspaceView === "autonomous" ? "旧版工作台" : "返回新版"}
-        </button>
       </header>
 
       {activeWorkspaceView === "autonomous" ? (
@@ -482,4 +485,4 @@ function MissionComposer({
 
 const TaskResult = DeliveryPanel;
 
-export { App, TaskResult, DeliveryReport };
+export { App, TaskResult, DeliveryReport, getTargetLabel };
