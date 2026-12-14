@@ -146,16 +146,21 @@ describe("useVoiceInput identity and cleanup", () => {
     return instances;
   }
 
-  test("intentional stop resets synchronously even when the browser never emits onend", () => {
+  test("intentional stop keeps trailing final results until onend while stopping the UI", () => {
     const instances = installRecognition();
-    const { result } = renderHook(() => useVoiceInput());
+    const onTranscript = vi.fn();
+    const { result } = renderHook(() => useVoiceInput({ onTranscript }));
     act(() => result.current.start());
     expect(result.current.listening).toBe(true);
     act(() => result.current.stop());
     expect(result.current.listening).toBe(false);
     expect(result.current.interimText).toBe("");
     expect(instances[0].stopCalled).toBe(true);
-    expect(instances[0].onend).toBeNull();
+    expect(instances[0].onend).toEqual(expect.any(Function));
+    act(() => instances[0].onresult({ resultIndex: 0, results: [Object.assign([{ transcript: "最后一句" }], { isFinal: true })] }));
+    expect(onTranscript).toHaveBeenCalledWith("最后一句");
+    act(() => instances[0].onend());
+    expect(instances[0].onresult).toBeNull();
   });
 
   test("stale callbacks cannot affect a restarted recognition session", () => {
@@ -190,5 +195,49 @@ describe("useVoiceInput identity and cleanup", () => {
     expect(recognition.onresult).toBeNull();
     expect(recognition.onerror).toBeNull();
     expect(recognition.onend).toBeNull();
+  });
+
+  test("abort invalidates trailing results and unmount stops recognizers without abort", () => {
+    const instances = installRecognition();
+    const onTranscript = vi.fn();
+    const hook = renderHook(() => useVoiceInput({ onTranscript }));
+    act(() => hook.result.current.start());
+    const stale = instances[0].onresult;
+    act(() => hook.result.current.abort());
+    act(() => stale({ resultIndex: 0, results: [Object.assign([{ transcript: "ignored" }], { isFinal: true })] }));
+    expect(onTranscript).not.toHaveBeenCalled();
+    hook.unmount();
+
+    const stopOnly = [];
+    class StopOnly { constructor() { stopOnly.push(this); } start() {} stop() { this.stopped = true; } }
+    window.SpeechRecognition = StopOnly;
+    const cleanup = renderHook(() => useVoiceInput());
+    act(() => cleanup.result.current.start());
+    cleanup.unmount();
+    expect(stopOnly[0].stopped).toBe(true);
+  });
+});
+
+describe("demo projection readiness and generation fixtures", () => {
+  test("patch presence does not imply delivery readiness", () => {
+    const cross = DEMO_SCENARIOS.find((item) => item.id === "demo-cross-stack");
+    const vague = DEMO_SCENARIOS.find((item) => item.id === "demo-vague-followup");
+    [2, 3].forEach((cursor) => expect(projectDemoSnapshot(cross, cursor).delivery.checklist.ready).toBe(false));
+    expect(projectDemoSnapshot(vague, 5).delivery.checklist.ready).toBe(false);
+    expect(projectDemoSnapshot(cross, 7).delivery.checklist.ready).toBe(true);
+    expect(projectDemoSnapshot(vague, 8).delivery.checklist.ready).toBe(true);
+  });
+
+  test("cross-stack repair changes its hash and includes the validation test; invalidation uses approved v1", () => {
+    const cross = DEMO_SCENARIOS.find((item) => item.id === "demo-cross-stack");
+    const failed = projectDemoSnapshot(cross, 3);
+    const repaired = projectDemoSnapshot(cross, 5);
+    expect(failed.run.patchSummary.patchHash).not.toBe(repaired.run.patchSummary.patchHash);
+    expect(failed.patchText).not.toBe(repaired.patchText);
+    expect(repaired.patchText).toContain("tests/domain/issueValidation.test.js");
+    const vague = DEMO_SCENARIOS.find((item) => item.id === "demo-vague-followup");
+    const v1Hash = projectDemoSnapshot(vague, 4).run.patchSummary.patchHash;
+    expect(projectDemoSnapshot(vague, 5).events.find((item) => item.type === "run.followup").payload.invalidatedApproval.patchHash).toBe(v1Hash);
+    expect(projectDemoSnapshot(vague, 4)).toEqual(projectDemoSnapshot(vague, 4));
   });
 });

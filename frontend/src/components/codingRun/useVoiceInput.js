@@ -5,6 +5,7 @@ const unsupportedHint = "当前浏览器暂不支持语音输入，建议使用 
 
 export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
   const recognitionRef = useRef(null);
+  const activeSessionIdRef = useRef(0);
   const transcriptRef = useRef(onTranscript);
   const [listening, setListening] = useState(false);
   const [interimText, setInterimText] = useState("");
@@ -18,8 +19,9 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
     } catch { setSupported(false); }
   }, []);
 
-  const detachAndStop = useCallback((mode = "stop") => {
+  const abortSession = useCallback(() => {
     const recognition = recognitionRef.current;
+    activeSessionIdRef.current += 1;
     recognitionRef.current = null;
     setListening(false);
     setInterimText("");
@@ -28,20 +30,22 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
     recognition.onerror = null;
     recognition.onend = null;
     try {
-      if (mode === "abort" && typeof recognition.abort === "function") recognition.abort();
-      else recognition.stop();
+      if (typeof recognition.abort === "function") recognition.abort();
+      else if (typeof recognition.stop === "function") recognition.stop();
     } catch {
-      try {
-        if (mode === "abort") recognition.stop();
-        else recognition.abort?.();
-      } catch { /* browser already ended */ }
+      try { recognition.stop?.(); } catch { /* browser already ended */ }
     }
   }, []);
-  const stop = useCallback(() => detachAndStop("stop"), [detachAndStop]);
-  const abort = useCallback(() => detachAndStop("abort"), [detachAndStop]);
+  const abort = abortSession;
+  const stop = useCallback(() => {
+    const recognition = recognitionRef.current;
+    if (!recognition) { setListening(false); setInterimText(""); return; }
+    setListening(false);
+    try { recognition.stop?.(); } catch { abortSession(); }
+  }, [abortSession]);
 
   const start = useCallback(() => {
-    if (recognitionRef.current) { stop(); return; }
+    if (recognitionRef.current) { abortSession(); }
     let Recognition;
     try { Recognition = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition); } catch { Recognition = null; }
     if (!Recognition) { setSupported(false); setError(unsupportedHint); return; }
@@ -49,12 +53,14 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
     setInterimText("");
     let recognition;
     try {
+      const sessionId = activeSessionIdRef.current + 1;
+      activeSessionIdRef.current = sessionId;
       recognition = new Recognition();
       recognition.lang = lang;
       recognition.interimResults = true;
       recognition.continuous = false;
       recognition.onresult = (event) => {
-        if (recognitionRef.current !== recognition) return;
+        if (activeSessionIdRef.current !== sessionId || recognitionRef.current !== recognition) return;
         let interim = "";
         let finalized = "";
         for (let index = event.resultIndex || 0; index < event.results.length; index += 1) {
@@ -67,15 +73,18 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
         if (finalized) transcriptRef.current?.(finalized);
       };
       recognition.onerror = (event) => {
-        if (recognitionRef.current !== recognition) return;
+        if (activeSessionIdRef.current !== sessionId || recognitionRef.current !== recognition) return;
         const code = event?.error;
         setError(code === "not-allowed" || code === "service-not-allowed"
           ? "未获取麦克风权限，请在浏览器地址栏允许麦克风访问"
           : code === "no-speech" ? "未检测到语音输入，请重试" : "语音输入暂时不可用，请重试");
       };
       recognition.onend = () => {
-        if (recognitionRef.current !== recognition) return;
+        if (activeSessionIdRef.current !== sessionId || recognitionRef.current !== recognition) return;
         recognitionRef.current = null;
+        recognition.onresult = null;
+        recognition.onerror = null;
+        recognition.onend = null;
         setListening(false);
         setInterimText("");
       };
@@ -87,11 +96,12 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
       setListening(false);
       setError("语音输入暂时不可用，请重试");
     }
-  }, [lang, stop]);
+  }, [abortSession, lang]);
 
   const toggle = useCallback(() => listening ? stop() : start(), [listening, start, stop]);
   useEffect(() => () => {
     const recognition = recognitionRef.current;
+    activeSessionIdRef.current += 1;
     recognitionRef.current = null;
     setListening(false);
     setInterimText("");
@@ -99,7 +109,10 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
       recognition.onresult = null;
       recognition.onerror = null;
       recognition.onend = null;
-      try { recognition.abort?.(); } catch { try { recognition.stop(); } catch { /* already ended */ } }
+      try {
+        if (typeof recognition.abort === "function") recognition.abort();
+        else if (typeof recognition.stop === "function") recognition.stop();
+      } catch { try { recognition.stop?.(); } catch { /* already ended */ } }
     }
   }, []);
   return { listening, interimText, error, supported, start, stop, abort, toggle, clearError: () => setError("") };

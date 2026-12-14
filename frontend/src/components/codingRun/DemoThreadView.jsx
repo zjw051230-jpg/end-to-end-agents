@@ -13,7 +13,18 @@ export default function DemoThreadView({ scenario, snapshot, playback, onExit, o
   const [traceOpen, setTraceOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const diffCloseButtonRef = useRef(null);
+  const moreMenuRef = useRef(null);
   useEffect(() => { setModalOpen(false); setDiffDrawerOpen(false); setDiffSelectedPath(""); setTraceOpen(false); setMoreOpen(false); }, [scenario?.id]);
+  useEffect(() => {
+    if (!moreOpen) return undefined;
+    const onPointerDown = (event) => { if (!moreMenuRef.current?.contains(event.target)) setMoreOpen(false); };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setMoreOpen(false); }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => { document.removeEventListener("pointerdown", onPointerDown); document.removeEventListener("keydown", onKeyDown, true); };
+  }, [moreOpen]);
   if (!scenario || !snapshot) return null;
   const phase = snapshot.currentStep?.phase || "explore";
   const progress = Math.min(4, Math.max(1, Number(snapshot.run.progressStage) || 1));
@@ -23,15 +34,16 @@ export default function DemoThreadView({ scenario, snapshot, playback, onExit, o
   const showBeforeAfter = () => { playback.pause(); setModalOpen(true); };
   const replayDemo = () => { setModalOpen(false); setDiffDrawerOpen(false); setDiffSelectedPath(""); setTraceOpen(false); setMoreOpen(false); playback.replay(); };
   const completed = snapshot.stepIndex === snapshot.totalSteps - 1;
-  const isGate = (block) => block.isCurrent && block.stepIndex === snapshot.stepIndex && playback.status === "waiting_gate";
-  const gateAction = (block) => block.kind === "plan" ? ["批准并执行（演示）", () => playback.advanceGate()] : block.kind === "delivery" ? ["批准提交（演示）", () => playback.advanceGate()] : block.kind === "followup" ? ["发送预设追问（演示）", () => playback.advanceGate()] : null;
+  const isGate = (block) => block.isCurrent && block.stepIndex === snapshot.stepIndex && Boolean(scenario.steps[block.stepIndex]?.requiresGate) && ["waiting_gate", "paused"].includes(playback.status);
+  const gateAction = (block) => block.kind === "plan" ? ["批准并执行（演示）", () => playback.advanceGate()] : block.kind === "delivery" ? ["批准提交（演示）", () => playback.advanceGate()] : block.kind === "followup" ? ["发送追问（演示）", () => playback.advanceGate()] : null;
+  const runMenuAction = (action) => { setMoreOpen(false); action(); };
   return <div className={`demo-thread-shell${diffDrawerOpen ? " demo-thread-shell--diff" : ""}`}>
     <section className="demo-thread" aria-label="离线演示线程">
       <div className="demo-control-bar">
         <strong className="demo-offline-badge">预设演示 · 离线回放</strong><span className="demo-step-count">步骤 {snapshot.stepIndex + 1} / {snapshot.totalSteps}</span>
         <div className="demo-control-buttons"><button type="button" onClick={playback.prev}>上一步</button><button type="button" onClick={playback.status === "completed" ? replayDemo : playback.togglePlay}>{playback.status === "completed" ? "重播" : playback.status === "playing" ? "暂停" : "继续"}</button><button type="button" onClick={playback.next}>下一步</button></div>
         <button type="button" className="demo-showcase-button" onClick={showBeforeAfter}>展示修改前后</button>
-        <div className="demo-more-wrap"><button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>更多</button>{moreOpen && <div className="demo-more-menu"><button type="button" onClick={() => playback.setSpeed(playback.speed === 1 ? 2 : 1)}>速度 {playback.speed}x / {playback.speed === 1 ? "2x" : "1x"}</button><button type="button" onClick={playback.skipToEnd}>跳至完成</button><button type="button" onClick={replayDemo}>重播</button><button type="button" onClick={onExit}>退出演示</button></div>}</div>
+        <div className="demo-more-wrap" ref={moreMenuRef}><button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>更多</button>{moreOpen && <div className="demo-more-menu"><button type="button" onClick={() => runMenuAction(() => playback.setSpeed(playback.speed === 1 ? 2 : 1))}>速度 {playback.speed}x / {playback.speed === 1 ? "2x" : "1x"}</button><button type="button" onClick={() => runMenuAction(playback.skipToEnd)}>跳至完成</button><button type="button" onClick={() => runMenuAction(replayDemo)}>重播</button><button type="button" onClick={() => runMenuAction(onExit)}>退出演示</button></div>}</div>
       </div>
       <header className="demo-thread-header"><div><h1>{scenario.title}</h1><p>patchboard · demo-preset <span className="demo-status-pill">{snapshot.run.status}</span></p></div><div className="demo-header-actions"><button type="button" onClick={() => { playback.pause(); setTraceOpen((v) => !v); }}>耗时与追踪</button><button type="button" aria-expanded={diffDrawerOpen} onClick={() => { playback.pause(); setDiffDrawerOpen((v) => !v); }}>查看变更</button></div></header>
       <ol className="demo-progress" aria-label="任务进度">{["探索", "计划", "修改", "验证"].map((label, index) => <li className={index + 1 < progress ? "complete" : index + 1 === progress ? "current" : ""} key={label}><span>{index + 1}</span>{label}</li>)}</ol>

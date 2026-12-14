@@ -448,15 +448,26 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const eventStreamRunRef = useRef(null);
   const eventSourceRef = useRef(null);
   const pollTimerRef = useRef(null);
+  const elapsedTimerRef = useRef(null);
+  const operationCounterRef = useRef(0);
+  const submitOperationRef = useRef(0);
+  const followupOperationRef = useRef(0);
+  const actionOperationRef = useRef(0);
+  const liveSelectionRevisionRef = useRef(0);
+  const pendingCreatedTaskIdRef = useRef(null);
+  const initialLiveSelectionDoneRef = useRef(false);
+  const deferredInitialLiveSelectionRef = useRef(false);
+  const userSelectedLiveTaskRef = useRef(false);
 
   useEffect(() => {
     if (modeRef.current !== "live") return undefined;
     if (!activeRun?.id || !["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status)) return undefined;
     const started = Date.parse(activeRun.startedAt || activeRun.createdAt) || Date.now();
-    const updateElapsed = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    const updateElapsed = () => { if (modeRef.current === "live") setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000))); };
     updateElapsed();
     const timer = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(timer);
+    elapsedTimerRef.current = timer;
+    return () => { window.clearInterval(timer); if (elapsedTimerRef.current === timer) elapsedTimerRef.current = null; };
   }, [activeRun?.id, activeRun?.status, activeRun?.startedAt, activeRun?.createdAt, mode]);
 
   const updateRun = useCallback((incoming) => {
@@ -498,8 +509,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
             .filter((run) => run?.kind === "coding_run")
             .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")))
           : [];
-        setRuns(listedRuns);
-        if (modeRef.current !== "live") return;
+        setRuns((current) => {
+          const byId = new Map();
+          [...current, ...listedRuns].forEach((run) => { if (run?.id && !byId.has(run.id)) byId.set(run.id, run); });
+          return [...byId.values()].sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
+        });
+        initialLiveSelectionDoneRef.current = true;
+        if (modeRef.current !== "live") { deferredInitialLiveSelectionRef.current = true; return; }
+        if (userSelectedLiveTaskRef.current || activeRunRef.current?.id) return;
         const newestPending = listedRuns.find((run) => isActiveStatus(run.status)) || null;
         if (newestPending) {
           activeRunRef.current = newestPending;
@@ -534,8 +551,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     }
 
     const generation = runGenerationRef.current;
-    const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
+    const isCurrent = () => !disposed && modeRef.current === "live" && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const refreshSnapshot = async () => {
+      if (!isCurrent()) return null;
       try {
         const response = await fetchTask(runId);
         if (isCurrent()) {
@@ -550,10 +568,11 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     };
 
     const poll = async () => {
-      if (polling || disposed) return;
+      if (polling || !isCurrent()) return;
       polling = true;
       try {
         try {
+          if (!isCurrent()) return;
           const eventResponse = await fetchRunEvents(runId, lastEventSeqRef.current);
           if (!isCurrent()) return;
           const newEvents = Array.isArray(eventResponse?.events) ? eventResponse.events : [];
@@ -561,6 +580,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         } catch {
           // A snapshot refresh can still recover the latest run state.
         }
+        if (!isCurrent()) return;
         const snapshot = await refreshSnapshot();
         if (snapshot && TERMINAL_STATUSES.has(snapshot.status) && pollTimer) {
           window.clearInterval(pollTimer);
@@ -575,6 +595,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
     const EventSourceImpl = globalThis.EventSource || (typeof window !== "undefined" ? window.EventSource : undefined);
     const bootstrap = async () => {
+      if (!isCurrent()) return;
       const [snapshotResponse, eventResponse] = await Promise.all([
         fetchTask(runId).catch(() => null),
         fetchRunEvents(runId).catch(() => null),
@@ -600,7 +621,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
           source = new EventSourceImpl(eventsUrl);
           eventSourceRef.current = source;
           EVENT_TYPES.forEach((type) => source.addEventListener(type, (message) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || eventSourceRef.current !== source) return;
             const event = eventFromMessage(message);
             ingestEvent(event);
             if (["approval.rejected", "run.committed", "run.pr_created", "run.stalled", "run.failed", "run.cancelled", "run.interrupted"].includes(event?.type)) {
@@ -608,7 +629,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
             }
           }));
           source.onerror = () => {
-            if (disposed || pollTimer || TERMINAL_STATUSES.has(activeRunRef.current?.status)) return;
+            if (!isCurrent() || eventSourceRef.current !== source || pollTimer || TERMINAL_STATUSES.has(activeRunRef.current?.status)) return;
             source?.close?.();
             poll();
             pollTimer = window.setInterval(poll, 4000);
@@ -728,6 +749,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     if (modeRef.current !== "live") return;
     const generation = runGenerationRef.current;
     if (submittingRef.current || submitting || !requirement.trim()) return;
+    const operationId = ++operationCounterRef.current;
+    submitOperationRef.current = operationId;
+    const selectionRevision = liveSelectionRevisionRef.current;
     submittingRef.current = true;
     setSubmitting(true);
     setLoadError("");
@@ -741,24 +765,31 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         ...(selectedTargetMode === "patchboard" ? { targetKind: "patchboard" } : {}),
         ...(selectedTargetMode === "custom" ? { targetPath: targetPath.trim() } : {}),
       });
-      if (modeRef.current !== "live" || runGenerationRef.current !== generation) return;
       const newRun = runFromResponse(response);
       if (newRun?.id) {
         const codingRun = { kind: "coding_run", ...newRun };
-        runGenerationRef.current += 1;
-        selectedRunIdRef.current = codingRun.id;
-        activeRunRef.current = codingRun;
-        setActiveRun(codingRun);
         setRuns((current) => [codingRun, ...current.filter((run) => run.id !== codingRun.id)]);
-        setTraceOpen(false);
-        setDiffDrawerOpen(false);
+        if (modeRef.current === "demo") {
+          if (liveSelectionRevisionRef.current === selectionRevision) pendingCreatedTaskIdRef.current = { id: codingRun.id, revision: selectionRevision };
+        } else if (modeRef.current === "live" && runGenerationRef.current === generation && liveSelectionRevisionRef.current === selectionRevision) {
+          liveSelectionRevisionRef.current += 1;
+          runGenerationRef.current += 1;
+          selectedRunIdRef.current = codingRun.id;
+          activeRunRef.current = codingRun;
+          setActiveRun(codingRun);
+          setTraceOpen(false);
+          setDiffDrawerOpen(false);
+        }
       }
-      setRequirement("");
+      if (modeRef.current === "live" && runGenerationRef.current === generation) setRequirement("");
     } catch (requestError) {
-      setLoadError(requestError.response?.data?.error || requestError.message || "Unable to start the run");
+      if (modeRef.current === "live" && runGenerationRef.current === generation) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to start the run");
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      if (submitOperationRef.current === operationId) {
+        submitOperationRef.current = 0;
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
   }
 
@@ -769,6 +800,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     const runId = activeRun?.id;
     if (!runId || !instruction || followupSubmittingRef.current) return;
     const generation = runGenerationRef.current;
+    const operationId = ++operationCounterRef.current;
+    followupOperationRef.current = operationId;
     const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     followupSubmittingRef.current = true;
     setFollowupSubmitting(true);
@@ -800,8 +833,11 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     } catch (requestError) {
       if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to continue the run");
     } finally {
-      followupSubmittingRef.current = false;
-      if (isCurrent()) setFollowupSubmitting(false);
+      if (followupOperationRef.current === operationId) {
+        followupOperationRef.current = 0;
+        followupSubmittingRef.current = false;
+        if (isCurrent() && modeRef.current === "live") setFollowupSubmitting(false);
+      }
     }
   }
 
@@ -810,6 +846,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     if (!activeRun?.id) return;
     const runId = activeRun.id;
     const generation = runGenerationRef.current;
+    const operationId = ++operationCounterRef.current;
+    actionOperationRef.current = operationId;
     const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     setActionLoading(true);
     setLoadError("");
@@ -825,7 +863,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     } catch (requestError) {
       if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to update approval");
     } finally {
-      if (isCurrent()) setActionLoading(false);
+      if (actionOperationRef.current === operationId) { actionOperationRef.current = 0; if (isCurrent() && modeRef.current === "live") setActionLoading(false); }
     }
   }
 
@@ -834,6 +872,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     if (!activeRun?.id) return;
     const runId = activeRun.id;
     const generation = runGenerationRef.current;
+    const operationId = ++operationCounterRef.current;
+    actionOperationRef.current = operationId;
     const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     setActionLoading(true);
     setLoadError("");
@@ -844,7 +884,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     } catch (requestError) {
       if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to cancel the run");
     } finally {
-      if (isCurrent()) setActionLoading(false);
+      if (actionOperationRef.current === operationId) { actionOperationRef.current = 0; if (isCurrent() && modeRef.current === "live") setActionLoading(false); }
     }
   }
 
@@ -853,6 +893,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     if (!activeRun?.id) return;
     const runId = activeRun.id;
     const generation = runGenerationRef.current;
+    const operationId = ++operationCounterRef.current;
+    actionOperationRef.current = operationId;
     const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     setActionLoading(true);
     setLoadError("");
@@ -864,26 +906,41 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     } catch (requestError) {
       if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to create commit");
     } finally {
-      if (isCurrent()) setActionLoading(false);
+      if (actionOperationRef.current === operationId) { actionOperationRef.current = 0; if (isCurrent() && modeRef.current === "live") setActionLoading(false); }
     }
   }
 
   function selectRun(run) {
+    liveSelectionRevisionRef.current += 1;
+    userSelectedLiveTaskRef.current = true;
+    pendingCreatedTaskIdRef.current = null;
+    submitOperationRef.current = 0;
+    submittingRef.current = false;
+    setSubmitting(false);
+    actionOperationRef.current = 0;
+    followupOperationRef.current = 0;
+    setActionLoading(false);
+    followupSubmittingRef.current = false;
+    setFollowupSubmitting(false);
     if (modeRef.current === "demo") exitDemo();
     if (activeRunRef.current?.id === run.id && activeRun) return;
     runGenerationRef.current += 1;
-    setActionLoading(false);
     activeRunRef.current = run;
     selectedRunIdRef.current = run.id;
     setActiveRun(run);
     setDelivery(null);
     setPatchText("");
-    setFollowupSubmitting(false);
     setTraceOpen(false);
     setDiffDrawerOpen(false);
   }
 
   function startNewRun() {
+    liveSelectionRevisionRef.current += 1;
+    userSelectedLiveTaskRef.current = true;
+    pendingCreatedTaskIdRef.current = null;
+    submitOperationRef.current = 0;
+    submittingRef.current = false;
+    setSubmitting(false);
     if (modeRef.current === "demo") exitDemo();
     runGenerationRef.current += 1;
     selectedRunIdRef.current = null;
@@ -940,13 +997,24 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     .filter((target) => !target.builtIn && target.id !== "patchboard" && target.path !== "builtin:patchboard");
 
   function enterDemo(scenarioId) {
+    if (!userSelectedLiveTaskRef.current && !activeRunRef.current?.id) deferredInitialLiveSelectionRef.current = true;
     modeRef.current = "demo";
     setMode("demo");
     runGenerationRef.current += 1;
+    submitOperationRef.current = 0;
+    followupOperationRef.current = 0;
+    actionOperationRef.current = 0;
+    submittingRef.current = false;
+    followupSubmittingRef.current = false;
+    setSubmitting(false);
+    setFollowupSubmitting(false);
+    setActionLoading(false);
     eventSourceRef.current?.close?.();
     eventSourceRef.current = null;
     if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
     pollTimerRef.current = null;
+    if (elapsedTimerRef.current) window.clearInterval(elapsedTimerRef.current);
+    elapsedTimerRef.current = null;
     composerVoice.abort?.();
     followupVoice.abort?.();
     demoPlayback.startScenario(scenarioId);
@@ -956,7 +1024,39 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     demoPlayback.exit();
     modeRef.current = "live";
     setMode("live");
-    runGenerationRef.current += 1;
+    const generation = ++runGenerationRef.current;
+    const selectionRevision = liveSelectionRevisionRef.current;
+    const shouldAutoSelect = deferredInitialLiveSelectionRef.current && !userSelectedLiveTaskRef.current && !activeRunRef.current?.id;
+    const pending = pendingCreatedTaskIdRef.current;
+    fetchTasks().then((response) => {
+      const listedRuns = Array.isArray(response?.tasks) ? response.tasks.filter((run) => run?.kind === "coding_run").sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || ""))) : [];
+      setRuns((current) => {
+        const byId = new Map(current.map((run) => [run.id, run]));
+        listedRuns.forEach((run) => { if (!byId.has(run.id)) byId.set(run.id, run); });
+        return [...byId.values()].sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
+      });
+      let target = null;
+      if (pending && pending.revision === selectionRevision && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => run.id === pending.id) || runs.find((run) => run.id === pending.id) || null;
+      if (!target && shouldAutoSelect && !userSelectedLiveTaskRef.current && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => isActiveStatus(run.status)) || null;
+      if (target && liveSelectionRevisionRef.current === selectionRevision && runGenerationRef.current === generation) {
+        pendingCreatedTaskIdRef.current = null;
+        userSelectedLiveTaskRef.current = false;
+        activeRunRef.current = target;
+        selectedRunIdRef.current = target.id;
+        setActiveRun(target);
+        fetchTask(target.id).then((response) => {
+          const snapshot = runFromResponse(response);
+          if (modeRef.current === "live" && runGenerationRef.current === generation && selectedRunIdRef.current === target.id && snapshot?.id === target.id) updateRun(snapshot);
+        }).catch(() => {});
+      } else if (activeRunRef.current?.id) {
+        const selectedId = activeRunRef.current.id;
+        fetchTask(selectedId).then((response) => {
+          const snapshot = runFromResponse(response);
+          if (modeRef.current === "live" && runGenerationRef.current === generation && selectedRunIdRef.current === selectedId && snapshot?.id === selectedId) updateRun(snapshot);
+        }).catch(() => {});
+      }
+      deferredInitialLiveSelectionRef.current = false;
+    }).catch(() => {});
   }
 
   useEffect(() => {
@@ -1027,7 +1127,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       {activeSection === "eval" ? (
         <div className="eval-workbench-content"><EvalDashboardPanel /></div>
       ) : (
-        <div className={`coding-workbench-grid${activeRun && diffDrawerOpen ? " coding-workbench-grid--with-diff" : ""}`}>
+        <div className={`coding-workbench-grid${mode === "live" && activeRun && diffDrawerOpen ? " coding-workbench-grid--with-diff" : ""}`}>
           <aside className="workbench-left-rail" aria-label="任务历史">
             <button className="new-run-button" type="button" onClick={startNewRun}>+ 新建任务</button>
             <div className="rail-demo-group" aria-label="评委演示"><strong>评委演示</strong>{demoPresets.map((preset) => <button type="button" key={preset.id} className={mode === "demo" && demoPlayback.scenario?.id === preset.id ? "active" : ""} aria-pressed={mode === "demo" && demoPlayback.scenario?.id === preset.id} onClick={() => enterDemo(preset.id)}>{preset.label}</button>)}</div>

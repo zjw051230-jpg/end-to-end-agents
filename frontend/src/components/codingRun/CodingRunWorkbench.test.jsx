@@ -1130,6 +1130,11 @@ describe("CodingRunWorkbench", () => {
     expect(fetchRunEvents).not.toHaveBeenCalled();
     expect(deliveryPreview).not.toHaveBeenCalled();
     expect(sourceInstances).toHaveLength(0);
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
+    await waitFor(() => expect(screen.queryByText("预设演示 · 离线回放")).toBeNull());
+    expect(await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ })).toBeTruthy();
+    expect(fetchTask).toHaveBeenCalledWith("late-live");
   });
 
   test("scripted demo gates advance locally without live mutation calls", async () => {
@@ -1154,7 +1159,7 @@ describe("CodingRunWorkbench", () => {
     cursor = 0;
     enter("演示 3 · 模糊收敛+追问");
     walkToGate("demo-vague-followup", "followup");
-    fireEvent.click(screen.getByRole("button", { name: "发送预设追问（演示）" }));
+    fireEvent.click(screen.getByRole("button", { name: "发送追问（演示）" }));
     expect(apiFns.map((fn) => fn.mock.calls.length)).toEqual(before);
   });
 
@@ -1183,5 +1188,123 @@ describe("CodingRunWorkbench", () => {
     fireEvent.click(historyButton);
     expect(screen.queryByText("预设演示 · 离线回放")).toBeNull();
     await waitFor(() => expect(sourceInstances.length).toBeGreaterThan(1));
+  });
+
+  test("manually stepped demo plan gate is visible and the more menu closes on actions and Escape", async () => {
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByRole("button", { name: "批准并执行（演示）" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "批准并执行（演示）" }));
+    expect(screen.getByText("步骤 3 / 7")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "跳至完成" }));
+    expect(screen.queryByRole("button", { name: "跳至完成" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "跳至完成" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("button", { name: "跳至完成" })).toBeNull();
+  });
+
+  test("a create resolving during demo is kept in live history and reconciled on exit", async () => {
+    let resolveCreate;
+    const created = createRun({ id: "created-during-demo", status: "running", requirement: "Run created before demo" });
+    submitAutonomousRun.mockReturnValue(new Promise((resolve) => { resolveCreate = resolve; }));
+    render(<CodingRunWorkbench />);
+    const composer = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.change(composer, { target: { value: "Run created before demo" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    await act(async () => resolveCreate({ run: created }));
+    expect(screen.getByText("预设演示 · 离线回放")).toBeTruthy();
+    fetchTasks.mockResolvedValue({ tasks: [created] });
+    fetchTask.mockResolvedValue({ run: created });
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
+    expect(await screen.findByRole("button", { name: /选择任务：Run created before demo/ })).toBeTruthy();
+    await waitFor(() => expect(fetchTask).toHaveBeenCalledWith("created-during-demo"));
+  });
+
+  test("approval and follow-up controls recover across demo and stale completions cannot clear newer work", async () => {
+    const run = createRun({ id: "pending-controls", status: "awaiting_plan_approval", workspace: { workspacePath: "/tmp/run" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ run });
+    let rejectApproval, resolveApproval;
+    approveRunGate.mockImplementationOnce(() => new Promise((_, reject) => { rejectApproval = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveApproval = resolve; }));
+    const rendered = render(<CodingRunWorkbench />);
+    await screen.findByRole("button", { name: /批准并执行/ });
+    fireEvent.click(screen.getByRole("button", { name: "批准并执行" }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: /选择任务：Add a compact delivery summary/ }));
+    const approve = screen.getByRole("button", { name: "批准并执行" });
+    expect(approve.disabled).toBe(false);
+    fireEvent.click(approve);
+    await act(async () => rejectApproval(new Error("stale approval")));
+    expect(screen.getByRole("button", { name: "批准并执行" }).disabled).toBe(true);
+    await act(async () => resolveApproval({ run: createRun({ id: run.id, status: "running" }) }));
+    rendered.unmount();
+
+    const followRun = createRun({ id: "follow-control", status: "verified", workspace: { workspacePath: "/tmp/run" } });
+    fetchTasks.mockResolvedValue({ tasks: [followRun] });
+    fetchTask.mockResolvedValue({ run: followRun });
+    let rejectFollowup, resolveFollowup;
+    submitRunFollowup.mockImplementationOnce(() => new Promise((_, reject) => { rejectFollowup = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFollowup = resolve; }));
+    render(<CodingRunWorkbench />);
+    const followup = await screen.findByLabelText("Follow-up instruction");
+    fireEvent.change(followup, { target: { value: "Add one edge case" } });
+    fireEvent.click(screen.getByRole("button", { name: /继续执行/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: /选择任务：Add a compact delivery summary/ }));
+    const continueButton = screen.getByRole("button", { name: /继续执行/ });
+    expect(continueButton.disabled).toBe(false);
+    fireEvent.click(continueButton);
+    await act(async () => rejectFollowup(new Error("stale follow-up")));
+    expect(screen.getByRole("button", { name: /正在继续/ }).disabled).toBe(true);
+    await act(async () => resolveFollowup({ run: createRun({ id: followRun.id, status: "running" }) }));
+    expect(screen.queryByRole("button", { name: /正在继续/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /继续执行/ }).disabled).toBe(true);
+  });
+
+  test("live diff grid class is suspended in demo and restored on exit", async () => {
+    fetchTasks.mockResolvedValue({ tasks: [createRun({ id: "diff-run", status: "running" })] });
+    fetchTask.mockResolvedValue({ task: createRun({ id: "diff-run", status: "running" }) });
+    render(<CodingRunWorkbench />);
+    await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ });
+    const grid = document.querySelector(".coding-workbench-grid");
+    fireEvent.click(screen.getByRole("button", { name: "查看变更" }));
+    expect(grid.classList.contains("coding-workbench-grid--with-diff")).toBe(true);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    expect(grid.classList.contains("coding-workbench-grid--with-diff")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /选择任务：Add a compact delivery summary/ }));
+    expect(grid.classList.contains("coding-workbench-grid--with-diff")).toBe(true);
+    expect(screen.getByRole("button", { name: "收起变更" })).toBeTruthy();
+  });
+
+  test("a rejected in-flight poll and stale SSE error cannot issue live reads in demo", async () => {
+    const sources = [];
+    class Source { constructor() { sources.push(this); } addEventListener() {} close() { this.closed = true; } }
+    vi.stubGlobal("EventSource", Source);
+    fetchTasks.mockResolvedValue({ tasks: [createRun({ id: "poll-run", status: "running" })] });
+    fetchTask.mockResolvedValue({ task: createRun({ id: "poll-run", status: "running" }) });
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(sources).toHaveLength(1));
+    let rejectPoll;
+    fetchRunEvents.mockReturnValueOnce(new Promise((_, reject) => { rejectPoll = reject; }));
+    const taskCalls = fetchTask.mock.calls.length;
+    const eventCalls = fetchRunEvents.mock.calls.length;
+    act(() => sources[0].onerror());
+    expect(fetchRunEvents).toHaveBeenCalledTimes(eventCalls + 1);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    act(() => rejectPoll(new Error("offline")));
+    act(() => sources[0].onerror?.());
+    await act(async () => Promise.resolve());
+    expect(fetchTask).toHaveBeenCalledTimes(taskCalls);
+    expect(fetchRunEvents).toHaveBeenCalledTimes(eventCalls + 1);
+    expect(sources[0].closed).toBe(true);
   });
 });

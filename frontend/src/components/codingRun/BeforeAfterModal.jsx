@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CloseIcon, DiffCompareIcon } from "./StudioIcons.jsx";
 
 const shellStyle = { position: "fixed", inset: 0, zIndex: 1000, background: "rgba(13, 20, 35, .62)", display: "grid", placeItems: "center", padding: 16 };
@@ -37,7 +37,7 @@ function ScenarioMockup({ scenario, resetToken }) {
     return <section key={side} aria-label={isAfter ? "修改后 · 优化效果" : "修改前 · 基线"} style={{ border: "1px solid #e0e5ef", borderRadius: 13, padding: 15, minWidth: 0, background: "#fbfcff" }}>
       <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 }}><strong>{isAfter ? "修改后 · 优化效果" : "修改前 · 基线"}</strong><span style={badgeStyle}>模拟界面</span></header>
       {isSearch && <><div style={{ color: "#647087", fontSize: 13, marginBottom: 9 }}>{isAfter ? "忽略大小写" : "区分大小写"}</div><label style={{ display: "block", fontSize: 13 }}>搜索任务<input aria-label="搜索任务" value={query} onChange={(e) => setQuery(e.target.value)} style={{ display: "block", width: "100%", boxSizing: "border-box", marginTop: 5, padding: 9, border: "1px solid #ccd4e2", borderRadius: 8 }} /></label><div aria-live="polite" style={{ marginTop: 12, fontWeight: 700 }}>{(isAfter ? after : before).length} 条匹配</div>{(isAfter ? after : before).length ? <ul style={{ paddingLeft: 20 }}>{(isAfter ? after : before).map((item) => <li key={item}>{isAfter ? <Highlight text={item} query={query} /> : item}</li>)}</ul> : <p role="status" style={{ color: "#758096" }}>暂无匹配任务</p>}</>}
-      {isPriority && <>{isAfter && <label>优先级筛选<select aria-label="优先级筛选" value={priority} onChange={(e) => setPriority(e.target.value)} style={{ display: "block", marginTop: 6, padding: 8, width: "100%" }}>{["全部", "High", "Medium", "Low"].map((v) => <option key={v}>{v}</option>)}</select></label>}<div aria-live="polite" style={{ marginTop: 12 }}>{(isAfter ? after : before).length} 条任务</div><ul style={{ paddingLeft: 20 }}>{(isAfter ? after : before).map((issue, i) => <li key={`${issue.title}-${i}`} style={{ margin: "8px 0" }}>{issue.title}{isAfter && <span style={{ ...badgeStyle, marginLeft: 7, background: issue.priority === "high" ? "#fee6e6" : issue.priority === "low" ? "#e7f5ec" : "#fff2d8", color: "#593f20" }}>{issue.priority}</span>}</li>)}</ul>{isAfter && <form onSubmit={(e) => { e.preventDefault(); if (!newTitle.trim()) return; setIssues((all) => [...all, { title: newTitle.trim(), priority: newPriority }]); setNewTitle(""); }}><label>快速新建<input aria-label="新任务标题" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="任务标题" style={{ display: "block", width: "100%", boxSizing: "border-box", margin: "5px 0", padding: 8, border: "1px solid #ccd4e2", borderRadius: 8 }} /></label><label>优先级<select aria-label="新任务优先级" value={newPriority} onChange={(e) => setNewPriority(e.target.value)} style={{ display: "block", width: "100%", margin: "5px 0 9px", padding: 8 }}>{["high", "medium", "low"].map((v) => <option key={v}>{v}</option>)}</select></label><button type="submit" style={buttonStyle}>添加任务</button></form>}</>}
+      {isPriority && <>{isAfter && <label>优先级筛选<select aria-label="优先级筛选" value={priority} onChange={(e) => setPriority(e.target.value)} style={{ display: "block", boxSizing: "border-box", height: 34, lineHeight: 1.2, whiteSpace: "nowrap", marginTop: 6, padding: "4px 28px 4px 8px", width: "100%" }}>{["全部", "High", "Medium", "Low"].map((v) => <option key={v}>{v}</option>)}</select></label>}<div aria-live="polite" style={{ marginTop: 12 }}>{(isAfter ? after : before).length} 条任务</div><ul style={{ paddingLeft: 20 }}>{(isAfter ? after : before).map((issue, i) => <li key={`${issue.title}-${i}`} style={{ margin: "8px 0" }}>{issue.title}{isAfter && <span style={{ ...badgeStyle, marginLeft: 7, background: issue.priority === "high" ? "#fee6e6" : issue.priority === "low" ? "#e7f5ec" : "#fff2d8", color: "#593f20" }}>{issue.priority}</span>}</li>)}</ul>{isAfter && <form onSubmit={(e) => { e.preventDefault(); if (!newTitle.trim()) return; setIssues((all) => [...all, { title: newTitle.trim(), priority: newPriority }]); setNewTitle(""); }}><label>快速新建<input aria-label="新任务标题" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="任务标题" style={{ display: "block", width: "100%", boxSizing: "border-box", margin: "5px 0", padding: 8, border: "1px solid #ccd4e2", borderRadius: 8 }} /></label><label>优先级<select aria-label="新任务优先级" value={newPriority} onChange={(e) => setNewPriority(e.target.value)} style={{ display: "block", boxSizing: "border-box", height: 34, lineHeight: 1.2, whiteSpace: "nowrap", width: "100%", margin: "5px 0 9px", padding: "4px 28px 4px 8px" }}>{["high", "medium", "low"].map((v) => <option key={v}>{v}</option>)}</select></label><button type="submit" style={buttonStyle}>添加任务</button></form>}</>}
       {!isSearch && !isPriority && <>{isAfter ? <><strong>活跃任务: {includeArchived ? 6 : 4}</strong><p><span style={badgeStyle}>已归档: 2</span></p><div aria-live="polite">当前统计范围：{includeArchived ? "包含活跃与已归档" : "仅活跃任务"}</div><label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 9 }}><input type="checkbox" checked={includeArchived} onChange={(e) => setIncludeArchived(e.target.checked)} />包含已归档 (includeArchived=true)</label></> : <><strong>总任务数: 6</strong><p>统计包含已归档任务</p></>}</>}
     </section>;
   };
@@ -52,15 +52,45 @@ export default function BeforeAfterModal({ open, scenario, snapshot, onClose, on
   const transferredFocus = useRef(false);
   const wasOpen = useRef(false);
   const canOpenDiff = Boolean(snapshot?.hasPatchAtCursor);
-  useEffect(() => {
-    if (open && scenario && !wasOpen.current) {
+  useLayoutEffect(() => {
+    const active = Boolean(open && scenario);
+    const firstFocusable = () => dialogRef.current?.querySelector("button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])");
+    const restore = () => {
+      if (!transferredFocus.current && previousFocus.current?.isConnected) previousFocus.current.focus?.();
+    };
+    if (active && !wasOpen.current) {
       previousFocus.current = document.activeElement;
       transferredFocus.current = false;
       setTab(0);
-      requestAnimationFrame(() => dialogRef.current?.querySelector("button, input, select, [tabindex]:not([tabindex='-1'])")?.focus());
+      firstFocusable()?.focus();
     }
-    if (!open && wasOpen.current && !transferredFocus.current) previousFocus.current?.focus?.();
-    wasOpen.current = Boolean(open && scenario);
+    wasOpen.current = active;
+    if (!active && previousFocus.current) restore();
+    if (!active) previousFocus.current = null;
+    if (!active) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = [...dialog.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")];
+      if (!focusable.length) return;
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
+    };
+    const onFocusIn = (event) => {
+      if (dialogRef.current && !dialogRef.current.contains(event.target)) firstFocusable()?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      if (wasOpen.current) {
+        wasOpen.current = false;
+        restore();
+      }
+    };
   }, [open, scenario]);
   if (!open || !scenario) return null;
   const evidence = scenario.beforeAfter?.evidenceComparison || {};
@@ -68,13 +98,6 @@ export default function BeforeAfterModal({ open, scenario, snapshot, onClose, on
     if (event.key === "Escape") { event.preventDefault(); onClose?.(); return; }
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       if (event.target?.getAttribute?.("role") === "tab") { event.preventDefault(); const nextTab = tab === 0 ? 1 : 0; setTab(nextTab); dialogRef.current?.querySelectorAll("[role='tab']")[nextTab]?.focus(); }
-    }
-    if (event.key === "Tab") {
-      const focusable = [...dialogRef.current.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")];
-      if (!focusable.length) return;
-      const first = focusable[0], last = focusable[focusable.length - 1];
-      if (event.shiftKey && (document.activeElement === first || !dialogRef.current.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && (document.activeElement === last || !dialogRef.current.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
     }
   };
   const openDiff = () => { if (!canOpenDiff) return; transferredFocus.current = true; onOpenFullDiff?.(); };

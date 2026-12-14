@@ -2383,7 +2383,14 @@ body,
 .demo-completion-card > div { display: flex; flex-wrap: wrap; gap: 7px; }
 .demo-completion-card button:last-child { background: #111827; color: #fff; }
 .demo-trace-panel { padding: 12px 18px; border-top: 1px solid #e5e7eb; }
-.demo-diff-drawer { min-width: 0; width: min(480px, 48vw); flex: 0 0 min(480px, 48vw); }
+.demo-diff-drawer { min-width: 0; width: auto; min-height: 0; }
+.demo-diff-drawer .codex-diff-drawer-header > button { flex-shrink: 0; white-space: nowrap; }
+.demo-diff-drawer .codex-diff-drawer-body { min-height: 0; overflow: auto; }
+.demo-diff-drawer pre, .demo-diff-drawer code { overflow-wrap: anywhere; }
+@media (min-width: 1080px) {
+  .demo-thread-shell--diff { display: grid; grid-template-columns: minmax(0, 1fr) minmax(350px, 430px); }
+  .demo-thread-shell--diff .demo-thread { width: auto; min-width: 0; }
+}
 .before-after-backdrop { background: rgba(17,24,39,.62); }
 .before-after-dialog { width: min(1040px,100%); max-height: min(90vh,900px); overflow: auto; border: 1px solid #d1d5db; border-radius: 14px; background: #fff; }
 .ba-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
@@ -2396,6 +2403,9 @@ body,
   .demo-progress { padding: 10px; }
   .demo-diff-drawer { position: fixed; z-index: 40; top: 52px; right: 0; bottom: 0; width: min(100vw,520px); height: calc(100vh - 52px); }
   .ba-grid { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 1079px) {
+  .demo-thread-shell--diff .demo-diff-drawer { position: fixed; z-index: 40; top: 52px; right: 0; bottom: 0; width: min(100vw, 520px); height: calc(100vh - 52px); box-shadow: -16px 0 40px rgba(17,24,39,.16); }
 }
 @media (prefers-reduced-motion: reduce) {
   .demo-preset-button { transition-duration: 0.01ms; }

@@ -28,6 +28,32 @@ describe("BeforeAfterModal", () => {
     opener.remove();
   });
 
+  test("focuses synchronously, traps both Tab directions from outside, restores on unmount, and hands focus to diff", () => {
+    const opener = document.createElement("button"); opener.textContent = "Open modal"; document.body.appendChild(opener); opener.focus();
+    const rendered = render(<BeforeAfterModal open scenario={scenario("demo-cross-stack")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} onOpenFullDiff={vi.fn()} />);
+    const dialog = screen.getByRole("dialog");
+    const controls = [...dialog.querySelectorAll("button, input, select")];
+    expect(document.activeElement).toBe(controls[0]);
+    opener.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    opener.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(controls[controls.length - 1]);
+    rendered.unmount();
+    expect(document.activeElement).toBe(opener);
+
+    const onOpenFullDiff = vi.fn();
+    const second = render(<BeforeAfterModal open scenario={scenario("demo-cross-stack")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} onOpenFullDiff={onOpenFullDiff} />);
+    fireEvent.click(screen.getByRole("tab", { name: "代码与测试对比" }));
+    fireEvent.click(screen.getByRole("button", { name: /打开完整代码 Diff/ }));
+    expect(onOpenFullDiff).toHaveBeenCalledOnce();
+    second.rerender(<BeforeAfterModal open={false} scenario={scenario("demo-cross-stack")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} onOpenFullDiff={onOpenFullDiff} />);
+    expect(document.activeElement).not.toBe(opener);
+    second.unmount();
+    opener.remove();
+  });
+
   test("searches demo 1 in both panels, highlights the after match, and resets inputs", () => {
     renderModal();
     expect(screen.getAllByText("0 条匹配")).toHaveLength(1);
@@ -43,12 +69,17 @@ describe("BeforeAfterModal", () => {
 
   test("filters and creates demo 2 issues without submitting navigation, and toggles demo 3 archived counts", () => {
     const demoTwo = renderModal("demo-cross-stack");
-    fireEvent.change(screen.getByRole("combobox", { name: "优先级筛选" }), { target: { value: "High" } });
+    const priorityFilter = screen.getByRole("combobox", { name: "优先级筛选" });
+    expect(priorityFilter.style.height).toBe("34px");
+    expect(priorityFilter.style.whiteSpace).toBe("nowrap");
+    fireEvent.change(priorityFilter, { target: { value: "High" } });
     expect(screen.getAllByText("Improve dashboard filters")).toHaveLength(2);
     expect(screen.getAllByText("Add request retry guide")).toHaveLength(1); // baseline remains unfiltered
     fireEvent.change(screen.getByRole("combobox", { name: "优先级筛选" }), { target: { value: "全部" } });
     fireEvent.change(screen.getByRole("textbox", { name: "新任务标题" }), { target: { value: "Judge added task" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "新任务优先级" }), { target: { value: "high" } });
+    const newPriority = screen.getByRole("combobox", { name: "新任务优先级" });
+    expect(newPriority.style.height).toBe("34px");
+    fireEvent.change(newPriority, { target: { value: "high" } });
     const form = screen.getByRole("textbox", { name: "新任务标题" }).closest("form");
     const submit = createEvent.submit(form, { bubbles: true, cancelable: true });
     fireEvent(form, submit);

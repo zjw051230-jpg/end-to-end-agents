@@ -19,29 +19,56 @@ export function projectDemoSnapshot(scenario, cursor) {
     progressStage: 1, isCompleted: false,
   };
   let patchText = "";
+  let verifiedPatchHash = null;
+  let preview = null;
+  let currentGeneration = 0;
   for (let index = 0; index <= stepIndex; index += 1) {
     const step = scenario.steps[index];
     const delta = step.statePatch || {};
+    const previousPatchHash = run.patchSummary?.patchHash;
+    const generationChanged = delta.reviewGeneration !== undefined && Number(delta.reviewGeneration) !== currentGeneration;
+    if (generationChanged) {
+      currentGeneration = Number(delta.reviewGeneration) || currentGeneration;
+      verifiedPatchHash = null;
+      preview = null;
+      run.delivery = null;
+    }
     for (const [key, value] of Object.entries(delta)) {
       if (value !== undefined) run[key] = clone(value);
+    }
+    if (delta.patchSummary && delta.patchSummary.patchHash !== previousPatchHash) {
+      verifiedPatchHash = null;
+      preview = null;
+      run.delivery = null;
     }
     run.progressStage = step.progressStage;
     const stepEvents = (step.events || []).map((item) => clone(item));
     events.push(...stepEvents);
     if (typeof delta.patchText === "string") patchText = delta.patchText;
     for (const item of stepEvents) {
+      const edited = item.type === "patch.updated" || item.type === "run.followup" || item.type === "repair.started"
+        || (item.type === "tool.completed" && ["edit_file", "create_file", "write_file"].includes(String(item.payload?.tool || "").toLowerCase()));
+      if (edited) { verifiedPatchHash = null; preview = null; run.delivery = null; }
       if (item.type === "user.message") messages.push({ role: "user", text: item.payload.text, seq: item.seq, timestamp: item.timestamp });
       if (item.type === "plan.generated" && !run.plan) run.plan = clone(step.statePatch.plan || item.payload.plan || null);
       if (item.type === "run.followup") followUps.push({ instruction: item.payload.instruction, seq: item.seq, timestamp: item.timestamp, reviewGeneration: item.payload.reviewGeneration });
-      if (item.type === "verification.completed") run.latestVerificationReceipt = clone(item.payload.receipt || item.payload);
+      if (item.type === "verification.completed") {
+        run.latestVerificationReceipt = clone(item.payload.receipt || item.payload);
+        const receipt = run.latestVerificationReceipt;
+        if (receipt.passed === true && (!receipt.patchHash || receipt.patchHash === run.patchSummary?.patchHash)) verifiedPatchHash = run.patchSummary?.patchHash || receipt.patchHash;
+        else verifiedPatchHash = null;
+      }
       if (item.type === "approval.granted") {
         const gate = item.payload.gate || "delivery";
         run.approvals = { ...run.approvals, [gate]: { ...item.payload } };
         run.pendingGate = null;
       }
-      if (item.type === "approval.invalidated") run.approvals = {};
+      if (item.type === "approval.invalidated") { run.approvals = {}; preview = null; }
       if (item.type === "approval.requested") run.pendingGate = { ...item.payload };
-      if (item.type === "delivery.preview_ready") run.delivery = { ...(run.delivery || {}), ...clone(item.payload) };
+      if (item.type === "delivery.preview_ready") {
+        const payload = clone(item.payload);
+        preview = payload.patchHash === run.patchSummary?.patchHash && verifiedPatchHash === run.patchSummary?.patchHash ? payload : null;
+      }
     }
     if (step.blockKind === "plan" && !messages.some((message) => message.kind === "plan" && message.stepIndex === index)) {
       messages.push({ role: "assistant", kind: "plan", text: step.statePatch.plan?.summary || "计划已生成", seq: stepEvents[0]?.seq, timestamp: stepEvents[0]?.timestamp });
@@ -61,11 +88,14 @@ export function projectDemoSnapshot(scenario, cursor) {
   run.patchText = patchText;
   run.isCompleted = Boolean(run.isCompleted || currentStep?.phase === "done" || (stepIndex >= 0 && stepIndex === totalSteps - 1));
   const hasPatchAtCursor = Boolean(run.patchSummary && patchText);
+  const isCurrentPatchVerified = Boolean(run.patchSummary?.patchHash && verifiedPatchHash === run.patchSummary.patchHash);
   const delivery = hasPatchAtCursor ? {
     patchText, changedFiles: clone(run.changedFiles || run.patchSummary.changedFiles || []),
     additions: run.additions ?? run.patchSummary.additions ?? 0, deletions: run.deletions ?? run.patchSummary.deletions ?? 0,
     currentPatchHash: run.patchSummary.patchHash, reviewGeneration: run.reviewGeneration || 1,
-    checklist: { ready: true }, verificationReceipt: clone(run.latestVerificationReceipt),
+    status: preview ? "ready" : isCurrentPatchVerified ? "verified" : "pending_verification",
+    checklist: { ...(preview?.checklist || {}), ready: Boolean(preview && isCurrentPatchVerified && preview.checklist?.ready === true) },
+    verificationReceipt: isCurrentPatchVerified ? clone(run.latestVerificationReceipt) : null,
   } : null;
   run.delivery = delivery;
   return {
