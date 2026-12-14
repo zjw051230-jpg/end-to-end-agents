@@ -12,7 +12,7 @@ function phaseName(value) {
 }
 
 function phaseLabel(value) {
-  return value === "explore" ? "探索" : "编码";
+  return ({ explore: "探索", plan: "计划审批", coding: "编码", repair: "修复", verify: "验证", verification: "验证", delivery: "交付", done: "交付", followup: "追问" })[value] || "编码";
 }
 
 function timestampValue(value) {
@@ -33,8 +33,8 @@ function spanRecords(run) {
   return [
     ...[...models, ...recordedSpans].map((span, index) => ({
       ...span,
-      kind: "model",
-      phase: phaseName(span.phase),
+      kind: run?.isDemo && span.kind ? span.kind : "model",
+      phase: run?.isDemo && span.kind ? (span.phase || span.stage || "coding") : phaseName(span.phase),
       seq: Number.isFinite(Number(span.seq)) ? Number(span.seq) : null,
       timestamp: span.timestamp,
       startOffsetMs: Number.isFinite(Number(span.startOffsetMs)) ? Number(span.startOffsetMs) : timestampValue(span.timestamp),
@@ -97,7 +97,7 @@ function TraceWaterfallPanel({ run }) {
         <dl className="trace-metrics-grid">
           <Metric label="KV-Cache 命中率" value={`${numberFormat.format(cacheHitPct)}%`} detail={`${numberFormat.format(cachedTokens)} / ${numberFormat.format(promptTokens)} tokens`} />
           <Metric label="总 Token" value={numberFormat.format(number(usage.totalTokens))} detail={`${numberFormat.format(number(usage.reasoningTokens))} 推理 Token`} />
-          <Metric label="总耗时" value={`${numberFormat.format(number(usage.latencyMs))} ms`} detail={`${numberFormat.format(number(run?.repairRounds))} 轮修复`} />
+          <Metric label="总耗时" value={`${numberFormat.format(number(usage.latencyMs ?? run?.trace?.totalDurationMs))} ms`} detail={`${numberFormat.format(number(run?.repairRounds))} 轮修复`} />
           <Metric label="探索 / 编码" value={`${numberFormat.format(number(explore.turns))} / ${numberFormat.format(number(coding.turns))} 轮`} detail={`${numberFormat.format(number(explore.totalTokens))} / ${numberFormat.format(number(coding.totalTokens))} tokens · ${numberFormat.format(number(explore.latencyMs))} / ${numberFormat.format(number(coding.latencyMs))} ms`} />
         </dl>
         <p className="trace-compaction-note">上下文压缩 {numberFormat.format(number(usage.compactedObservations))} 次 · 节省 {numberFormat.format(number(usage.compactionSavedChars))} 字符</p>
@@ -112,7 +112,7 @@ function TraceWaterfallPanel({ run }) {
           <div className="trace-waterfall-list">
             {records.map((record, index) => {
               const width = longestDuration > 0 ? Math.max(4, (record.durationMs / longestDuration) * 100) : 4;
-              const kindLabel = record.kind === "model" ? "模型" : record.kind === "verify" ? "验证" : "工具";
+              const kindLabel = ({ model: "模型", tool: "工具", gate: "审批", verification: "验证", verify: "验证", delivery: "交付" })[record.kind] || "工具";
               return (
                 <div className="trace-span-row" key={`${record.seq ?? record.timestamp ?? "span"}-${index}`}>
                   <div className="trace-span-description">

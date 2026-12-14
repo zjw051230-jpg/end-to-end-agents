@@ -94,6 +94,12 @@ function clickDemoPreset(title) {
   }
 }
 
+function armComposerPreset(title) {
+  const region = within(screen.getByLabelText("评委演示预设"));
+  const button = region.getAllByRole("button").find((candidate) => candidate.textContent.includes(title));
+  fireEvent.click(button);
+}
+
 describe("CodingRunWorkbench", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1549,5 +1555,127 @@ describe("CodingRunWorkbench", () => {
       await Promise.resolve();
     });
     expect(fetchArtifactContent).toHaveBeenCalledTimes(artifactCallsBefore);
+  });
+
+  test("arming a preset preserves the live draft and starter through playback unless explicitly converted", async () => {
+    render(<CodingRunWorkbench />);
+    const composer = await screen.findByLabelText("Autonomous requirement");
+    const starter = screen.getByRole("button", { name: "搜索忽略大小写" });
+    fireEvent.click(starter);
+    const liveDraft = composer.value;
+    armComposerPreset("演示 2 · 跨栈自修复");
+    expect(composer.value).toBe("在表单、接口与列表支持 low / medium / high 优先级");
+    fireEvent.click(screen.getByRole("button", { name: /模拟执行/ }));
+    expect(screen.getByText("预设演示 · 离线回放")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出演示" }));
+    const restored = await screen.findByLabelText("Autonomous requirement");
+    expect(restored.value).toBe(liveDraft);
+    expect(screen.getByRole("button", { name: "搜索忽略大小写" }).className).toContain("selected");
+    expect(screen.getByRole("button", { name: /开始执行/ }).disabled).toBe(false);
+    expect(submitAutonomousRun).not.toHaveBeenCalled();
+  });
+
+  test("pending live creation does not block the demo button or either Enter modifier", async () => {
+    let resolveCreate;
+    const created = createRun({ id: "pending-live-create", status: "running", requirement: "pending live requirement" });
+    submitAutonomousRun.mockReturnValue(new Promise((resolve) => { resolveCreate = resolve; }));
+    fetchTask.mockResolvedValue({ run: created });
+    render(<CodingRunWorkbench />);
+    const composer = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.change(composer, { target: { value: "pending live requirement" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    await waitFor(() => expect(submitAutonomousRun).toHaveBeenCalledTimes(1));
+
+    armComposerPreset("演示 1 · 精准修复");
+    const simulate = screen.getByRole("button", { name: /模拟执行/ });
+    expect(simulate.disabled).toBe(false);
+    fireEvent.click(simulate);
+    expect(screen.getByText("预设演示 · 离线回放")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出演示" }));
+    let returnedComposer = await screen.findByLabelText("Autonomous requirement");
+
+    for (const modifier of ["metaKey", "ctrlKey"]) {
+      armComposerPreset("演示 2 · 跨栈自修复");
+      returnedComposer = screen.getByLabelText("Autonomous requirement");
+      fireEvent.keyDown(returnedComposer, { key: "Enter", [modifier]: true });
+      expect(screen.getByText("预设演示 · 离线回放")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "更多" }));
+      fireEvent.click(screen.getByRole("button", { name: "退出演示" }));
+      returnedComposer = await screen.findByLabelText("Autonomous requirement");
+    }
+
+    await act(async () => resolveCreate({ run: created }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /选择任务：pending live requirement/ })).toBeTruthy());
+    expect(fetchTask).toHaveBeenCalledWith("pending-live-create");
+  });
+
+  test("initial live auto-selection disarms an armed preset before retrying a failed run", async () => {
+    let resolveInitialTasks;
+    const running = createRun({ id: "initial-running", requirement: "failed live requirement", status: "running" });
+    const failed = createRun({ id: "initial-running", requirement: "failed live requirement", status: "failed" });
+    fetchTasks.mockReturnValueOnce(new Promise((resolve) => { resolveInitialTasks = resolve; })).mockResolvedValue({ tasks: [failed] });
+    fetchTask.mockResolvedValue({ run: failed });
+    render(<CodingRunWorkbench />);
+    armComposerPreset("演示 1 · 精准修复");
+    await act(async () => resolveInitialTasks({ tasks: [running] }));
+    await screen.findByRole("button", { name: "修改配置并重试" });
+    fireEvent.click(screen.getByRole("button", { name: "修改配置并重试" }));
+    const composer = screen.getByLabelText("Autonomous requirement");
+    expect(composer.value).toBe("failed live requirement");
+    expect(screen.getByRole("button", { name: /开始执行/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /模拟执行/ })).toBeNull();
+  });
+
+  test("left rail arms from empty composer and voice, new task, and history selection disarm", async () => {
+    class SpeechRecognitionMock {
+      static instances = [];
+      constructor() { SpeechRecognitionMock.instances.push(this); }
+      start() {}
+      stop() { this.onend?.(); }
+    }
+    vi.stubGlobal("SpeechRecognition", SpeechRecognitionMock);
+    render(<CodingRunWorkbench />);
+    const composer = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.click(within(screen.getByLabelText("评委演示")).getByRole("button", { name: /演示 1 · 精准修复/ }));
+    expect(composer.value).toBe(DEMO_SCENARIOS[0].requirement);
+    fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+    const recognition = SpeechRecognitionMock.instances[0];
+    act(() => recognition.onresult({ resultIndex: 0, results: [{ 0: { transcript: "语音补充" }, isFinal: true }] }));
+    expect(screen.queryByRole("button", { name: /模拟执行/ })).toBeNull();
+    expect(composer.value).toContain("语音补充");
+
+    armComposerPreset("演示 1 · 精准修复");
+    fireEvent.click(screen.getByRole("button", { name: "+ 新建任务" }));
+    expect(screen.queryByRole("button", { name: /模拟执行/ })).toBeNull();
+  });
+
+  test("selecting live history disarms a composer preset", async () => {
+    const run = createRun({ id: "history-disarm", status: "running" });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    render(<CodingRunWorkbench />);
+    await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ });
+    fireEvent.click(screen.getByRole("button", { name: "+ 新建任务" }));
+    armComposerPreset("演示 1 · 精准修复");
+    expect(screen.getByRole("button", { name: /模拟执行/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /选择任务：Add a compact delivery summary/ }));
+    expect(screen.queryByRole("button", { name: /模拟执行/ })).toBeNull();
+  });
+
+  test("demo trace uses cumulative recorded spans, duration, and stage-specific badges", () => {
+    const scenario = DEMO_SCENARIOS[0];
+    const trace = scenario.steps.at(-1).statePatch.trace;
+    const { container } = render(<TraceWaterfallPanel run={{
+      isDemo: true,
+      usage: { turns: 0 },
+      trace,
+    }} />);
+    expect(screen.getByText("14,000 ms")).toBeTruthy();
+    expect(container.querySelectorAll(".trace-span-row")).toHaveLength(scenario.steps.length);
+    expect(container.querySelectorAll(".trace-kind-badge--gate").length).toBeGreaterThan(0);
+    expect(container.querySelectorAll(".trace-kind-badge--verification").length).toBeGreaterThan(0);
+    expect(container.querySelectorAll(".trace-kind-badge--delivery").length).toBeGreaterThan(0);
+    expect(container.querySelectorAll(".trace-kind-badge--model")).toHaveLength(0);
   });
 });

@@ -410,6 +410,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [requirement, setRequirement] = useState("");
   const [selectedStarter, setSelectedStarter] = useState("");
   const [armedDemoId, setArmedDemoId] = useState(null);
+  const savedLiveDraftRef = useRef(null);
   const [targetPath, setTargetPath] = useState("");
   const [selectedTargetMode, setSelectedTargetMode] = useState("default");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -433,11 +434,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const followupRef = useRef(null);
   const armedDemoIdRef = useRef(null);
   const appendRequirementTranscript = useCallback((text) => {
+    const displayedRequirement = DEMO_SCENARIOS.find((item) => item.id === armedDemoIdRef.current)?.requirement ?? requirement;
     draftRevisionRef.current += 1;
     armedDemoIdRef.current = null;
     setArmedDemoId(null);
-    setRequirement((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`);
-  }, []);
+    savedLiveDraftRef.current = null;
+    setRequirement(`${displayedRequirement}${displayedRequirement && !/\s$/.test(displayedRequirement) ? " " : ""}${text}`);
+    setSelectedStarter("");
+  }, [requirement]);
   const appendFollowupTranscript = useCallback((text) => setFollowupInstruction((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`), []);
   const composerVoice = useVoiceInput({ onTranscript: appendRequirementTranscript });
   const followupVoice = useVoiceInput({ onTranscript: appendFollowupTranscript });
@@ -534,6 +538,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         if (userSelectedLiveTaskRef.current || activeRunRef.current?.id) return;
         const newestPending = listedRuns.find((run) => isActiveStatus(run.status)) || null;
         if (newestPending) {
+          armedDemoIdRef.current = null;
+          setArmedDemoId(null);
+          savedLiveDraftRef.current = null;
           activeRunRef.current = newestPending;
           selectedRunIdRef.current = newestPending.id;
           setActiveRun(newestPending);
@@ -765,14 +772,25 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   function disarmDemoPreset() {
     armedDemoIdRef.current = null;
     setArmedDemoId(null);
+    savedLiveDraftRef.current = null;
+  }
+
+  function returnToLiveDraft() {
+    const scenario = DEMO_SCENARIOS.find((item) => item.id === armedDemoIdRef.current);
+    if (scenario) {
+      draftRevisionRef.current += 1;
+      setRequirement(scenario.requirement);
+      setSelectedStarter("");
+    }
+    disarmDemoPreset();
   }
 
   function armDemoPreset(scenarioId) {
     const scenario = DEMO_SCENARIOS.find((item) => item.id === scenarioId);
     if (!scenario) return;
-    draftRevisionRef.current += 1;
-    setRequirement(scenario.requirement);
-    setSelectedStarter("");
+    if (!armedDemoIdRef.current) {
+      savedLiveDraftRef.current = { requirement, selectedStarter, draftRevision: draftRevisionRef.current };
+    }
     setLoadError("");
     armedDemoIdRef.current = scenario.id;
     setArmedDemoId(scenario.id);
@@ -1094,6 +1112,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       if (pending && pending.revision === selectionRevision && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => run.id === pending.id) || runs.find((run) => run.id === pending.id) || null;
       if (!target && shouldAutoSelect && !userSelectedLiveTaskRef.current && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => isActiveStatus(run.status)) || runs.find((run) => run.id === deferredInitialTaskIdRef.current && isActiveStatus(run.status)) || null;
       if (target && liveSelectionRevisionRef.current === selectionRevision && runGenerationRef.current === generation) {
+        armedDemoIdRef.current = null;
+        setArmedDemoId(null);
+        savedLiveDraftRef.current = null;
         pendingCreatedTaskIdRef.current = null;
         userSelectedLiveTaskRef.current = false;
         activeRunRef.current = target;
@@ -1122,6 +1143,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       if (shouldAutoSelect && deferredInitialTaskIdRef.current && !userSelectedLiveTaskRef.current && liveSelectionRevisionRef.current === selectionRevision) {
         const target = runs.find((run) => run.id === deferredInitialTaskIdRef.current && isActiveStatus(run.status));
         if (target) {
+          armedDemoIdRef.current = null;
+          setArmedDemoId(null);
+          savedLiveDraftRef.current = null;
           activeRunRef.current = target;
           selectedRunIdRef.current = target.id;
           setActiveRun(target);
@@ -1169,6 +1193,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     const run = activeRun || {};
     const failedRequirement = run.requirement || run.request?.requirement || "";
     runGenerationRef.current += 1;
+    armedDemoIdRef.current = null;
+    setArmedDemoId(null);
+    savedLiveDraftRef.current = null;
     setActionLoading(false);
     setActiveRun(null);
     activeRunRef.current = null;
@@ -1413,12 +1440,12 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                     ref={requirementRef}
                     id="autonomous-requirement"
                     aria-label="Autonomous requirement"
-                    value={requirement}
+                    value={armedDemoScenario ? armedDemoScenario.requirement : requirement}
                     onChange={(event) => { draftRevisionRef.current += 1; setRequirement(event.target.value); setSelectedStarter(""); disarmDemoPreset(); }}
                     onKeyDown={(event) => {
                       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                         event.preventDefault();
-                        if (submitting || submittingRef.current) return;
+                        if (!armedDemoIdRef.current && (submitting || submittingRef.current)) return;
                         event.currentTarget.form?.requestSubmit();
                       }
                     }}
@@ -1441,10 +1468,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
                     </div>
                   )}
-                  {armedDemoScenario && <div className="armed-demo-banner" role="status"><span>已载入「{armedDemoScenario.title}」成功录像 · 点击「模拟执行」离线回放完整时间线，不耗 API 额度</span><button type="button" onClick={disarmDemoPreset}>切回真实执行</button></div>}
+                  {armedDemoScenario && <div className="armed-demo-banner" role="status"><span>已载入「{armedDemoScenario.title}」成功录像 · 点击「模拟执行」离线回放完整时间线，不耗 API 额度</span><button type="button" onClick={returnToLiveDraft}>切回真实执行</button></div>}
                   <div className="composer-footer">
                     <button className="settings-toggle" type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}><SettingsSlidersIcon size={16} />运行设置 <span className="target-chip" aria-hidden="true">{selectedTargetMode === "custom" ? (targetPath.split(/[\\/]/).filter(Boolean).pop() || "自定义") : "Patchboard"}</span><span aria-hidden="true">{settingsOpen ? "⌃" : "⌄"}</span></button>
-                    <div className="composer-submit-tools"><VoiceInputButton voice={composerVoice} /><kbd>⌘↵</kbd><button className={`button button-primary run-start-button${armedDemoScenario ? " run-start-button--demo" : ""}`} type="submit" disabled={submitting || !requirement.trim()}>{armedDemoScenario ? <><span aria-hidden="true">▶</span>模拟执行</> : <>{submitting ? "正在启动…" : "开始执行"}<ArrowUpIcon size={16} /></>}</button></div>
+                    <div className="composer-submit-tools"><VoiceInputButton voice={composerVoice} /><kbd>⌘↵</kbd><button className={`button button-primary run-start-button${armedDemoScenario ? " run-start-button--demo" : ""}`} type="submit" disabled={armedDemoScenario ? !armedDemoScenario.requirement.trim() : submitting || !requirement.trim()}>{armedDemoScenario ? <><span aria-hidden="true">▶</span>模拟执行</> : <>{submitting ? "正在启动…" : "开始执行"}<ArrowUpIcon size={16} /></>}</button></div>
                   </div>
                   {composerVoice.error && <div className="voice-error" role="status"><span>{composerVoice.error}</span><button type="button" aria-label="关闭语音提示" onClick={composerVoice.clearError}>×</button></div>}
                 </form>

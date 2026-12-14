@@ -14,7 +14,7 @@ export function projectDemoSnapshot(scenario, cursor) {
     id: scenario?.id || "demo", isDemo: true, status: "queued", requirement: scenario?.requirement || "",
     plan: null, messages, followUps, patchSummary: null, latestVerificationReceipt: null,
     approvals: {}, pendingGate: null, reviewGeneration: 0,
-    usage: { turns: 0, toolCalls: 0, totalTokens: 0, cachedTokens: 0, latencyMs: 0 },
+    usage: { turns: 0, toolCalls: 0, totalTokens: 0, cachedTokens: 0 },
     spans: [], timeline: [], workspace: { isolated: true, simulated: true }, delivery: null,
     progressStage: 1, isCompleted: false,
   };

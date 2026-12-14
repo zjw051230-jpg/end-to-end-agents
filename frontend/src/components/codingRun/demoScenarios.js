@@ -22,17 +22,27 @@ function makeSteps(definitions, elapsedTimeline) {
       payload: { ...(event.payload || {}) },
     }));
     const elapsedSec = elapsedTimeline[index];
-    const phaseName = ({ explore: "探索", plan: "计划审批", coding: "编辑代码", repair: "修复代码", verify: "验证", delivery: "交付预览", followup: "发送追问" })[item.phase] || "运行阶段";
-    const timelineLabel = item.timelineLabel || (item.phase === "verify" ? `验证 ${item.statePatch?.latestVerificationReceipt?.testsPassed ?? item.events?.find((entry) => entry.type === "verification.completed")?.payload?.receipt?.testsPassed ?? "通过"}` : item.requiresGate ? ({ plan: "计划审批", delivery: "审批通过", followup: "追问审批" })[item.requiresGate] : phaseName);
-    const durationMs = item.delayMs ?? (item.requiresGate ? 2000 : 1750);
+    const phaseName = ({ explore: "探索", plan: "计划审批", coding: "编辑代码", repair: "修复代码", verify: "验证", delivery: "交付预览", followup: "发送追问", done: "模拟提交" })[item.phase] || "运行阶段";
+    const receiptData = item.statePatch?.latestVerificationReceipt ?? item.events?.find((entry) => entry.type === "verification.completed")?.payload?.receipt;
+    const verifyCount = receiptData?.testsPassed != null && receiptData?.testsExecuted != null
+      ? `${receiptData.testsPassed}/${receiptData.testsExecuted}`
+      : "通过";
+    const timelineLabel = item.timelineLabel || (item.phase === "verify" ? `验证 ${verifyCount}` : item.phase === "delivery" ? (item.statePatch?.approvals?.delivery ? "审批通过" : "交付预览") : item.phase === "followup" ? "追问审批" : phaseName);
+    const delayMs = index < definitions.length - 1 ? (elapsedTimeline[index + 1] - elapsedTimeline[index]) * 1000 : 0;
+    const startOffsetMs = index === 0 ? 0 : elapsedTimeline[index - 1] * 1000;
+    const durationMs = index === 0 ? 600 : (elapsedTimeline[index] - elapsedTimeline[index - 1]) * 1000;
+    const kind = item.phase === "plan" || (item.phase === "delivery" && item.requiresGate) ? "gate"
+      : item.phase === "verify" ? "verification"
+        : item.phase === "delivery" || item.phase === "done" ? "delivery"
+          : ["explore", "coding", "repair", "followup"].includes(item.phase) ? "tool" : "model";
     traceSpans.push({
-      spanId: `demo-span-${index + 1}`, stage: item.phase, name: `${phaseName} · ${timelineLabel}`,
-      startOffsetMs: Math.max(0, elapsedSec * 1000 - durationMs), durationMs,
+      spanId: `demo-span-${index + 1}`, kind, phase: item.phase, stage: item.phase, name: `${phaseName} · ${timelineLabel}`,
+      startOffsetMs, durationMs,
       status: item.phase === "verify" && item.statePatch?.latestVerificationReceipt?.passed === false ? "failed" : "completed",
     });
     return {
       id: `step-${index}`, phase: item.phase, progressStage: item.progressStage || 1,
-      elapsedSec, timelineLabel, delayMs: durationMs, requiresGate: item.requiresGate || null,
+      elapsedSec, timelineLabel, delayMs, requiresGate: item.requiresGate || null,
       blockKind: item.blockKind || item.phase, events,
       statePatch: {
         status: undefined, plan: undefined, patchSummary: undefined, patchText: undefined, changedFiles: undefined,
@@ -98,7 +108,7 @@ export const DEMO_SCENARIOS = [
       { phase: "delivery", blockKind: "delivery", progressStage: 3, requiresGate: "delivery", statePatch: { status: "awaiting_delivery_approval", pendingGate: { gate: "delivery", patchHash: bugPatch.patchSummary.patchHash }, timeline: [{ timestamp: FIXED_TIME, label: "PreCompletionChecklist 全绿" }] }, events: [event("delivery.preview_ready", { patchHash: bugPatch.patchSummary.patchHash, reviewGeneration: 1, checklist: { ready: true } }), event("approval.requested", { gate: "delivery", patchHash: bugPatch.patchSummary.patchHash })], judgeNote: note("交付预览待审批", "交付清单全绿，等待人工点击「批准提交」。", "预览、验证回执与当前 patchHash 一致后才允许模拟提交。", "PreCompletionChecklist · delivery gate", "演示不会触发真实 Git。") },
       { phase: "delivery", blockKind: "delivery", progressStage: 4, statePatch: { status: "delivery_approved", pendingGate: null, reviewGeneration: 1, approvals: { delivery: { decision: "approve", patchHash: bugPatch.patchSummary.patchHash, reviewGeneration: 1 } } }, events: [event("approval.granted", { gate: "delivery", patchHash: bugPatch.patchSummary.patchHash, reviewGeneration: 1 })], judgeNote: note("审批与补丁绑定", "第 1 代审批同时绑定 patchHash 与 reviewGeneration。", "双重绑定令审批只对当前审阅代次和内容有效。", "approvals.delivery", "隔离提交操作已解锁。") },
       { phase: "done", blockKind: "done", progressStage: 4, statePatch: { status: "committed", isCompleted: true, usage: { totalTokens: 558, baselineTokens: 1000, tokenChangePercent: -44.2, kvCacheHitRatePercent: 73.1 }, timeline: [{ timestamp: FIXED_TIME, label: "隔离分支提交（模拟）" }] }, events: [event("delivery.committed", { mode: "simulation", branch: "demo/issue-search-case-insensitive", patchHash: bugPatch.patchSummary.patchHash })], judgeNote: note("演示提交完成", "隔离分支提交仅作模拟，展示实测提效指标。", "流程结束于本地投影，不执行 Git 命令；Token 降低 44.2%，KV-Cache 命中率 73.1%。", "delivery simulation · usage", "Token −44.2% · KV-Cache 73.1%。") },
-    ], [0, 3, 7, 12, 16, 19, 22]),
+    ], [0, 2, 4, 7, 10, 12, 14]),
   },
   {
     id: "demo-cross-stack", title: "演示 2 · 跨栈自修复", subtitle: "新增任务优先级", requirement: "在表单、接口与列表支持 low / medium / high 优先级",
@@ -117,7 +127,7 @@ export const DEMO_SCENARIOS = [
       { phase: "verify", blockKind: "verify", progressStage: 3, statePatch: { status: "verified", latestVerificationReceipt: receipt("v2", true, 44, 44, 312, crossPatchV2.patchSummary.patchHash) }, events: [event("verification.completed", { verificationId: "v2", reviewGeneration: 1, receipt: receipt("v2", true, 44, 44, 312, crossPatchV2.patchSummary.patchHash) })], judgeNote: note("二轮验证全绿", "v2 沙盒回归 44/44 通过。", "修复回合后重新运行 full profile，验证回执以 v2 标识。", "verification receipt · v2", "44/44 · 312 ms。") },
       { phase: "delivery", blockKind: "delivery", progressStage: 4, requiresGate: "delivery", statePatch: { status: "awaiting_delivery_approval", pendingGate: { gate: "delivery", patchHash: crossPatchV2.patchSummary.patchHash }, reviewGeneration: 1 }, events: [event("delivery.preview_ready", { patchHash: crossPatchV2.patchSummary.patchHash, reviewGeneration: 1, checklist: { ready: true } }), event("approval.requested", { gate: "delivery", patchHash: crossPatchV2.patchSummary.patchHash })], judgeNote: note("新补丁等待交付审批", "完整 Diff 与验证结果已就绪。", "交付门绑定修复后补丁，审批后可查看修改前后优先级交互。", "delivery preview · v2", "人工审批仍是提交前置条件。") },
       { phase: "delivery", blockKind: "delivery", progressStage: 4, statePatch: { status: "verified", pendingGate: null, approvals: { delivery: { decision: "approve", patchHash: crossPatchV2.patchSummary.patchHash, reviewGeneration: 1 } } }, events: [event("approval.granted", { gate: "delivery", patchHash: crossPatchV2.patchSummary.patchHash, reviewGeneration: 1 }), event("run.verified", { summary: "跨栈优先级变更已就绪" })], judgeNote: note("跨栈交付已就绪", "审批通过，可检查完整多文件 Diff 和前后交互。", "本地演示快照保留审批哈希、代次与最终验证证据。", "Patchboard priority comparison", "交付流程已完成，未执行真实提交。") },
-    ], [0, 3, 6, 11, 15, 19, 24, 28, 31]),
+    ], [0, 2, 4, 6, 8, 10, 12, 14, 16]),
   },
   {
     id: "demo-vague-followup", title: "演示 3 · 模糊收敛+追问", subtitle: "看板查询体验优化", requirement: requirements.vague,
@@ -136,7 +146,7 @@ export const DEMO_SCENARIOS = [
       { phase: "coding", progressStage: 2, statePatch: { ...vaguePatch, status: "running", reviewGeneration: 2, approvals: {}, pendingGate: null }, events: [action("edit_file", "src/routes/projects.js"), action("edit_file", "tests/api/routes.test.js")], judgeNote: note("同一工作区增量编辑", "保留服务改动，增加 includeArchived 路由和 API 测试。", "第二代补丁叠加在第一代隔离工作区上，只增加明确追问要求。", "src/routes/projects.js · tests/api/routes.test.js", "服务层改动完整保留。") },
       { phase: "verify", blockKind: "verify", progressStage: 3, statePatch: { status: "verified", latestVerificationReceipt: receipt("v2", true, 40, 40, 264, vaguePatch.patchSummary.patchHash) }, events: [event("verification.completed", { verificationId: "v2", reviewGeneration: 2, receipt: receipt("v2", true, 40, 40, 264, vaguePatch.patchSummary.patchHash) })], judgeNote: note("第二轮验证通过", "扩展后的第二代补丁 40/40 通过。", "v2 回执验证服务统计与 API 查询两部分，测试从 38 增至 40。", "verification receipt · v2", "38/38 → 40/40 · 264 ms。") },
       { phase: "delivery", blockKind: "delivery", progressStage: 4, statePatch: { status: "awaiting_delivery_approval", reviewGeneration: 2, pendingGate: { gate: "delivery", patchHash: vaguePatch.patchSummary.patchHash }, approvals: {} }, events: [event("delivery.preview_ready", { patchHash: vaguePatch.patchSummary.patchHash, reviewGeneration: 2, checklist: { ready: true }, tests: "38/38 → 40/40" })], judgeNote: note("第二代交付预览就绪", "新预览展示范围扩展及 38/38 → 40/40 验证变化。", "第二代 patchHash 与 generation 2 对齐，第一代交付审批不再适用。", "delivery preview · generation 2", "等待新一代人工审批。") },
-    ], [0, 3, 7, 12, 16, 19, 24, 28, 32]),
+    ], [0, 2, 4, 6, 8, 10, 12, 14, 16]),
   },
 ];
 

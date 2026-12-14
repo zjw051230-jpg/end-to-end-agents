@@ -174,12 +174,53 @@ describe("curated demo fixtures", () => {
 });
 
 describe("useDemoPlayback", () => {
+  test("plays each recorded timeline at exact 1x and 2x timestamps and replaces replay timers", () => {
+    vi.useFakeTimers();
+    for (const scenario of DEMO_SCENARIOS) {
+      for (const speed of [1, 2]) {
+        const { result, unmount } = renderHook(() => useDemoPlayback());
+        act(() => result.current.startScenario(scenario.id, { autoplay: true, autoAdvanceGates: true }));
+        if (speed === 2) {
+          act(() => result.current.setSpeed(2));
+          act(() => result.current.play());
+        }
+        expect(vi.getTimerCount()).toBe(1);
+        let elapsed = 0;
+        for (let index = 1; index < scenario.steps.length; index += 1) {
+          const interval = scenario.steps[index].elapsedSec - scenario.steps[index - 1].elapsedSec;
+          act(() => vi.advanceTimersByTime(interval * 1000 / speed));
+          elapsed += interval;
+          expect(result.current.cursor).toBe(index);
+          expect(result.current.projection.elapsedSec).toBe(scenario.steps[index].elapsedSec);
+          expect(elapsed).toBe(scenario.steps[index].elapsedSec);
+          if (index < scenario.steps.length - 1) expect(vi.getTimerCount()).toBe(1);
+        }
+        expect(result.current.status).toBe("completed");
+        expect(vi.getTimerCount()).toBe(0);
+        unmount();
+      }
+    }
+
+    const { result, unmount } = renderHook(() => useDemoPlayback());
+    act(() => result.current.startScenario("demo-bugfix", { autoplay: true, autoAdvanceGates: true }));
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => result.current.replay({ autoplay: true }));
+    expect(result.current.cursor).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   test("autoplay crosses approval gates and completes the full recording", () => {
     vi.useFakeTimers();
     const { result } = renderHook(() => useDemoPlayback());
     act(() => result.current.startScenario("demo-bugfix", { autoplay: true, autoAdvanceGates: true }));
     expect(result.current.status).toBe("playing");
-    for (let step = 0; step < 7; step += 1) act(() => vi.advanceTimersByTime(2500));
+    const scenario = DEMO_SCENARIOS.find((item) => item.id === "demo-bugfix");
+    for (let index = 1; index < scenario.steps.length; index += 1) {
+      const interval = scenario.steps[index].elapsedSec - scenario.steps[index - 1].elapsedSec;
+      act(() => vi.advanceTimersByTime(interval * 1000));
+    }
     expect(result.current.cursor).toBe(6);
     expect(result.current.status).toBe("completed");
     expect(vi.getTimerCount()).toBe(0);
@@ -260,7 +301,7 @@ describe("useDemoPlayback", () => {
     expect(vi.getTimerCount()).toBe(0);
     act(() => result.current.play());
     expect(vi.getTimerCount()).toBe(1);
-    act(() => vi.advanceTimersByTime(900));
+    act(() => vi.advanceTimersByTime(1000));
     expect(result.current.cursor).toBe(1);
   });
 });
