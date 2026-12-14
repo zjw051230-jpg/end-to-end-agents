@@ -61,6 +61,7 @@ function createOpenAICompatibleProvider({
 
     const startedAt = Date.now();
     const effectiveTimeoutMs = timeoutMs ?? defaultTimeoutMs;
+    let hardQuotaError = null;
     const { value: payload, retryCount } = await withRetry(async () => {
       if (signal?.aborted) throw createModelError("Model request was aborted by the caller.", "MODEL_ABORTED", signal.reason);
 
@@ -117,7 +118,11 @@ function createOpenAICompatibleProvider({
             const details = responsePayload?.error?.message || response.statusText || `HTTP ${response.status}`;
             const error = new Error(`Model request failed (${response.status}): ${details}`);
             error.status = response.status;
-            error.code = responsePayload?.error?.code;
+            const providerCode = String(responsePayload?.error?.code ?? "");
+            const rateLimit = response.status === 429 || /rate.?limit|token plan|quota/i.test(`${providerCode} ${details}`) || providerCode === "2056";
+            if (rateLimit) error.code = "MODEL_RATE_LIMITED";
+            else error.code = responsePayload?.error?.code;
+            if (rateLimit && (providerCode === "2056" || /token plan|quota.*(?:limit|exceed)|已达到.*用量上限/i.test(details))) hardQuotaError = error;
             error.retryAfterMs = parseRetryAfter(response);
             throw error;
           }
@@ -142,7 +147,10 @@ function createOpenAICompatibleProvider({
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (signal && onCallerAbort) signal.removeEventListener("abort", onCallerAbort);
       }
-    }, { maxRetries, sleepImpl, signal, onRetry });
+    }, { maxRetries, sleepImpl, signal, onRetry: async (info) => {
+      if (hardQuotaError) throw hardQuotaError;
+      return onRetry?.(info);
+    } });
 
     const choice = payload?.choices?.[0];
     return {

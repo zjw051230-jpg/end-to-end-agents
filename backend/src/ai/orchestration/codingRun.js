@@ -121,7 +121,8 @@ function createCodingRunExecutor({
       const exploreMessages = [{
         role: "user",
         content: [
-          "Explore this real isolated repository and return an evidence-based AgentPlan as JSON with summary, steps, candidateFiles, verificationStrategy, and risks.",
+          "Explore this real isolated repository and return an evidence-based AgentPlan as JSON with summary, steps, candidateFiles, verificationStrategy, risks, assumptions, and outOfScope. Use plain concise strings in all arrays.",
+          "For broad, vague, or high-level requests, scope the plan to 2–4 concrete, high-value, low-risk improvements grounded in this codebase's architecture. Populate assumptions and outOfScope so a human reviewer can approve the exact scope before coding.",
           `Do not make changes during exploration. You have at most ${budget.limits.maxExploreTurns} explore turns; stop calling tools and return the JSON plan once you have inspected the key target files (usually 2-3 turns). Keep exploration focused: issue targeted searches and bounded reads (typically 2-4 tool calls per turn) and return your AgentPlan JSON once you have enough evidence. Skill hints are advisory and may be empty.`,
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Compact repository map:\n${repoMap.text}`,
@@ -167,7 +168,7 @@ function createCodingRunExecutor({
           const checked = assertPathInWorkspace({ workspaceRoot, relativePath: entry.relativePath, mode: "read", policy });
           return computeContentHash(fs.readFileSync(checked.absolutePath, "utf8")) === entry.contentHash;
         } catch { return false; }
-      } });
+      }, candidateFiles: plan.candidateFiles.map((item) => typeof item === "string" ? item.split(/\s|:/, 1)[0] : item?.path).filter(Boolean) });
 
       let patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
       loopDetector.recordPatchHash(patchState.patchHash);
@@ -183,7 +184,9 @@ function createCodingRunExecutor({
         role: "user",
         content: [
           "Implement the task using the isolated workspace tools. Use the evidence digest when editing files and inspect additional ranges only when the task requires them.",
-          "Files already inspected during exploration are summarized below with their current `contentHash` values. You can edit inspected files directly using those hashes without re-reading them unless you need unread line ranges or after modifying a file. Batch independent tool calls when possible.",
+          "Every file listed in Verified Explore Evidence already contains its current verified `contentHash` and line excerpts. Do NOT re-read unchanged files already provided in full — call `edit_file` directly using the provided `contentHash`.",
+          "Plan multi-hunk edits per file in a single `edit_file` call where possible, and edit independent files in parallel.",
+          'Run `run_verification` with `profileId: "full"` ONCE after completing your code & test edits (avoid running separate unit/api profiles before full unless debugging a failure), then call `finish` immediately once full verification passes.',
           "Run only registered verification profiles. Before finishing, pass the host pre-completion checklist.",
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Evidence-based plan:\n${JSON.stringify(plan)}`,
@@ -304,16 +307,31 @@ function normalizePlan(value, requirement = "") {
     try { plan = JSON.parse(plan); } catch { plan = { summary: plan }; }
   }
   if (!plan || typeof plan !== "object" || Array.isArray(plan)) plan = {};
-  const strings = (items) => Array.isArray(items)
-    ? items.map((item) => typeof item === "string" ? item : item && typeof item === "object" ? JSON.stringify(item) : "").filter(Boolean)
-    : [];
+  const strings = (items, kind) => Array.isArray(items) ? items.map((item) => {
+    if (typeof item === "string") return item;
+    if (!item || typeof item !== "object") return "";
+    if (kind === "steps") { const action = item.action || ""; const title = item.title || action; const detail = item.detail && item.detail !== action ? ` — ${item.detail}` : ""; const files = Array.isArray(item.files) ? ` [${item.files.join(", ")}]` : item.file ? ` [${item.file}]` : ""; return `${title}${detail}${files}`; }
+    if (kind === "candidateFiles") { const file = item.path || item.file || ""; return file ? `${file}${item.role ? ` (${item.role})` : ""}${item.why || item.evidence ? `: ${item.why || item.evidence}` : ""}` : ""; }
+    if (kind === "risks") return `${item.risk || item.title || item.detail || ""}${item.mitigation ? `（缓解：${item.mitigation}）` : ""}`;
+    return item.text || item.detail || item.title || item.description || "";
+  }).filter(Boolean) : [];
+  const summary = String(plan.summary || plan.content || `Implement: ${requirement}`);
   return {
-    summary: String(plan.summary || plan.content || `Implement: ${requirement}`).slice(0, 1200),
-    steps: strings(plan.steps),
-    candidateFiles: strings(plan.candidateFiles),
-    verificationStrategy: strings(plan.verificationStrategy).length ? strings(plan.verificationStrategy) : ["full"],
-    risks: strings(plan.risks),
+    summary: truncateSummary(summary, 1800),
+    steps: strings(plan.steps, "steps"),
+    candidateFiles: strings(plan.candidateFiles, "candidateFiles"),
+    verificationStrategy: strings(plan.verificationStrategy, "verificationStrategy").length ? strings(plan.verificationStrategy, "verificationStrategy") : ["full"],
+    risks: strings(plan.risks, "risks"),
+    assumptions: strings(plan.assumptions, "assumptions").slice(0, 6),
+    outOfScope: strings(plan.outOfScope, "outOfScope").slice(0, 6),
   };
+}
+
+function truncateSummary(value, limit) {
+  if (value.length <= limit) return value;
+  const head = value.slice(0, limit - 1);
+  const boundary = Math.max(head.lastIndexOf("。"), head.lastIndexOf("."), head.lastIndexOf("\n"), head.lastIndexOf(" "));
+  return `${head.slice(0, boundary > limit * 0.6 ? boundary + 1 : head.length).trimEnd()}…`;
 }
 
 function failRun(emit, code, message, details) {
@@ -367,4 +385,4 @@ function sanitizeChecklist(checklist, workspaceRoot, policy) {
   return { ...checklist, changedFiles: visibleChangedFiles(workspaceRoot, checklist.changedFiles || [], policy) };
 }
 
-module.exports = { createCodingRunExecutor, parseAgentPlan, buildPublicPatchView, memoryScopeKey };
+module.exports = { createCodingRunExecutor, parseAgentPlan, normalizePlan, buildPublicPatchView, memoryScopeKey };

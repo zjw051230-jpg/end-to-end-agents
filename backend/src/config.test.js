@@ -16,6 +16,7 @@ describe("getConfig", () => {
     expect(config.targetRepoPath).toBe(path.resolve(config.projectRoot, "../target"));
     expect(config.conduitRepoPath).toBe(config.targetRepoPath);
     expect(config.targetRepoExplicit).toBe(true);
+    expect(config.targetRepoSource).toBe("target");
     expect(config.agentMode).toBe("autonomous");
   });
 
@@ -25,6 +26,8 @@ describe("getConfig", () => {
     expect(config.llm).toEqual({ apiKey: "legacy-key", model: "legacy-model", baseUrl: "https://api.minimaxi.com/v1", provider: "ark" });
     expect(config.targetRepoPath).toBe(path.resolve(config.projectRoot, "../legacy"));
     expect(config.targetRepoExplicit).toBe(true);
+    expect(config.targetRepoSource).toBe("legacy");
+    expect(config.autonomousTargetExplicit).toBe(false);
   });
 
   it("uses defaults when no target or LLM settings are supplied", () => {
@@ -32,6 +35,7 @@ describe("getConfig", () => {
 
     expect(config.targetRepoPath).toBe(path.resolve(config.projectRoot, "../conduit-realworld-example-app"));
     expect(config.targetRepoExplicit).toBe(false);
+    expect(config.targetRepoSource).toBe("default");
     expect(config.llm).toEqual({ apiKey: "", model: "", baseUrl: "https://api.minimaxi.com/v1", provider: "minimax" });
     expect(config.agentMode).toBe("autonomous");
     expect(getConfig({ AGENT_MODE: "legacy" }).agentMode).toBe("legacy");

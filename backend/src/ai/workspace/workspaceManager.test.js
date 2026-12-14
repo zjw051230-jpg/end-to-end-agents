@@ -97,13 +97,20 @@ describe("target resolution and isolated workspaces", () => {
     });
   });
 
-  test.each(["TARGET_REPO_PATH", "CONDUIT_REPO_PATH"])("does not fall back when %s points to a missing path", (variable) => {
+  test("does not fall back when TARGET_REPO_PATH points to a missing path", () => {
+    const variable = "TARGET_REPO_PATH";
     const missingPath = path.join(tempRoot(), "not-a-repository");
     expect(() => resolveTarget({ projectRoot, env: { [variable]: missingPath } })).toThrow(expect.objectContaining({
       code: "TARGET_REPO_NOT_FOUND",
       statusCode: 400,
       details: { targetPath: missingPath, source: `env.${variable}` },
     }));
+  });
+
+  test("falls back for missing legacy target and allows explicit Patchboard selection", () => {
+    const missingPath = path.join(tempRoot(), "missing-legacy");
+    expect(resolveTarget({ projectRoot, env: { CONDUIT_REPO_PATH: missingPath } })).toMatchObject({ targetId: "patchboard", kind: "builtin_fixture" });
+    expect(resolveTarget({ projectRoot, env: {}, explicitTargetPath: "PATCHBOARD" })).toMatchObject({ targetId: "patchboard", kind: "builtin_fixture" });
   });
 
   test("rejects blank explicit targets", () => {

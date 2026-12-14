@@ -35,6 +35,8 @@ function createAiRouter({ config, taskStore, runController } = {}) {
   const projectSkillsDirectory = require("node:path").join(__dirname, "../ai/skills/project");
 
   router.get("/config", (req, res) => {
+    const fs = require("node:fs");
+    const path = require("node:path");
     const skills = loadSkills(skillsDirectory);
     const projectSkills = loadProjectSkills(projectSkillsDirectory);
     const resolvedLlm = config.llm || config.ark || {};
@@ -42,6 +44,18 @@ function createAiRouter({ config, taskStore, runController } = {}) {
       repoPath: config.conduitRepoPath,
       targetRepoPath: config.targetRepoPath || config.conduitRepoPath,
       targetRepoExplicit: Boolean(config.targetRepoExplicit),
+      targetRepoAvailable: config.targetRepoAvailable !== undefined
+        ? Boolean(config.targetRepoAvailable)
+        : fs.existsSync(config.targetRepoPath || config.conduitRepoPath || ""),
+      autonomousTargetExplicit: config.autonomousTargetExplicit !== undefined
+        ? Boolean(config.autonomousTargetExplicit)
+        : Boolean(config.targetRepoExplicit),
+      availableTargets: [
+        { id: "patchboard", label: "内置 Patchboard 沙盒", kind: "patchboard", path: "patchboard", available: true },
+        ...((config.targetRepoAvailable ?? fs.existsSync(config.targetRepoPath || config.conduitRepoPath || ""))
+          ? [{ id: path.basename(config.targetRepoPath || config.conduitRepoPath), label: path.basename(config.targetRepoPath || config.conduitRepoPath), kind: "external", path: path.resolve(config.targetRepoPath || config.conduitRepoPath), available: true }]
+          : []),
+      ],
       agentMode: config.agentMode || "legacy",
       llm: {
         provider: resolvedLlm.provider || "openai-compatible",

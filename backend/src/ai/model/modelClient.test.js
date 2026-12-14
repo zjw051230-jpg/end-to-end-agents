@@ -292,6 +292,16 @@ describe("OpenAI-compatible model provider", () => {
     expect(calls).toBe(1);
   });
 
+  it("classifies rate limits and fails hard quota errors without retries", async () => {
+    let calls = 0;
+    const rateLimit = providerWith(async () => { calls++; return makeResponse({ error: { message: "rate limit" } }, { status: 429 }); }, { sleepImpl: async () => {} });
+    await expect(rateLimit.completeTurn({ messages: [] })).rejects.toMatchObject({ status: 429, code: "MODEL_RATE_LIMITED" });
+    calls = 0;
+    const quota = providerWith(async () => { calls++; return makeResponse({ error: { code: 2056, message: "已达到 Token Plan 用量上限" } }, { status: 429 }); }, { sleepImpl: async () => {} });
+    await expect(quota.completeTurn({ messages: [] })).rejects.toMatchObject({ status: 429, code: "MODEL_RATE_LIMITED" });
+    expect(calls).toBe(1);
+  });
+
   it("honors Retry-After on retry and recognizes transient errors", async () => {
     let calls = 0;
     const sleeps = [];

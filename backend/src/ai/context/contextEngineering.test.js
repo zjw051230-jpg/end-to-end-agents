@@ -17,6 +17,14 @@ describe("exploration evidence handoff", () => {
     collector.recordToolResult({ toolName: "read_file", args: {}, result: { ok: true, relativePath: "src/a.js", contentHash: "old", content: "old excerpt" } });
     expect(JSON.parse(collector.buildHandoffDigest({ validateFile: () => false }).text).files).toEqual([]);
   });
+  it("hands off complete small candidate files with verified hashes within the budget", () => {
+    const collector = createExploreEvidenceCollector();
+    const content = Array.from({ length: 3 }, (_, i) => `${i + 1}: const line${i + 1} = true;`).join("\n");
+    collector.recordToolResult({ toolName: "read_file", args: { startLine: 1, endLine: 3 }, result: { ok: true, relativePath: "src/a.js", contentHash: "verified", totalLines: 3, startLine: 1, endLine: 3, content } });
+    const result = collector.buildHandoffDigest({ candidateFiles: ["src/a.js"], validateFile: () => true });
+    expect(result.totalChars).toBeLessThanOrEqual(12000);
+    expect(JSON.parse(result.text).files[0]).toMatchObject({ contentHash: "verified", excerpt: content, full: true });
+  });
   it("deduplicates file reads, preserves hashes, captures search pointers, and caps the digest", () => {
     const collector = createExploreEvidenceCollector({ maxFiles: 4, maxExcerptChars: 120, maxTotalChars: 240 });
     collector.recordToolResult({

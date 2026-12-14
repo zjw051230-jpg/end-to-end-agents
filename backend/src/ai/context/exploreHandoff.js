@@ -1,4 +1,4 @@
-function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 1800, maxTotalChars = 10000 } = {}) {
+function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 12000, maxTotalChars = 12000 } = {}) {
   for (const [name, value] of Object.entries({ maxFiles, maxExcerptChars, maxTotalChars })) {
     if (!Number.isInteger(value) || value < 0) throw new TypeError(`${name} must be a non-negative integer`);
   }
@@ -64,12 +64,15 @@ function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 1800,
     };
   }
 
-  function buildHandoffDigest({ validateFile } = {}) {
+  function buildHandoffDigest({ validateFile, candidateFiles = [], maxFullFileLines = 140 } = {}) {
+    const candidates = new Set(candidateFiles.map((item) => typeof item === "string" ? item : item?.path).filter(Boolean));
     const digestFiles = sortedFiles().filter((entry) => !validateFile || validateFile(entry) === true).map((entry) => ({
       relativePath: entry.relativePath,
       contentHash: entry.contentHash,
       totalLines: entry.totalLines,
       excerpt: entry.excerpt.slice(0, maxExcerptChars),
+      full: candidates.has(entry.relativePath) && Number(entry.totalLines) <= maxFullFileLines
+        && entry.ranges.some((range) => range.startLine <= 1 && range.endLine >= Number(entry.totalLines)),
     }));
     const includedHits = searchHits.slice();
     const digest = { files: digestFiles, searchHits: includedHits };

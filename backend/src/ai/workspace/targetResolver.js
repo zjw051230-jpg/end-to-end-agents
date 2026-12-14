@@ -22,6 +22,10 @@ function resolveTarget({ config, env = process.env, projectRoot, explicitTargetP
   let configuredPath;
   let source;
 
+  if (typeof explicitTargetPath === "string" && explicitTargetPath.trim().toLowerCase() === "patchboard") {
+    return builtinTarget(root);
+  }
+
   if (explicitTargetPath !== undefined) {
     source = "explicitTargetPath";
     if (typeof explicitTargetPath !== "string" || explicitTargetPath.trim() === "") {
@@ -32,12 +36,17 @@ function resolveTarget({ config, env = process.env, projectRoot, explicitTargetP
     configuredPath = env.TARGET_REPO_PATH;
     source = "env.TARGET_REPO_PATH";
   } else if (env && env.CONDUIT_REPO_PATH) {
-    configuredPath = env.CONDUIT_REPO_PATH;
-    source = "env.CONDUIT_REPO_PATH";
+    const legacyPath = path.resolve(root, env.CONDUIT_REPO_PATH);
+    if (fs.existsSync(legacyPath) && isDirectory(legacyPath)) {
+      configuredPath = env.CONDUIT_REPO_PATH;
+      source = "env.CONDUIT_REPO_PATH";
+    }
   } else if (config && config.targetRepoExplicit === true) {
     configuredPath = config.targetRepoPath || config.conduitRepoPath;
     source = config.targetRepoPath ? "config.targetRepoPath" : "config.conduitRepoPath";
-    if (!configuredPath) {
+    const missingLegacy = config.targetRepoSource === "legacy" && (!configuredPath || !isDirectory(path.resolve(root, configuredPath)));
+    if (missingLegacy) configuredPath = undefined;
+    if (!configuredPath && !missingLegacy) {
       throw notFound(path.resolve(root, ""), source);
     }
   }
@@ -57,6 +66,10 @@ function resolveTarget({ config, env = process.env, projectRoot, explicitTargetP
     };
   }
 
+  return builtinTarget(root);
+}
+
+function builtinTarget(root) {
   const fixturePath = path.resolve(root, "fixtures/patchboard");
   if (!fs.existsSync(fixturePath) || !isDirectory(fixturePath)) {
     throw notFound(fixturePath, "builtin");

@@ -3,6 +3,28 @@ const os = require("node:os");
 const path = require("node:path");
 const { createRunController } = require("../../runtime/runController");
 const { createWorkspaceManager, resolveTarget, createWorkspacePolicy } = require("../workspace");
+const { normalizePlan } = require("./codingRun");
+
+describe("plan normalization", () => {
+  it("formats structured plan entries and truncates summaries at readable boundaries", () => {
+    const plan = normalizePlan({
+      summary: `${"Readable words. ".repeat(150)}`,
+      steps: [{ title: "Update", action: "change", detail: "service behavior", file: "src/a.js" }],
+      candidateFiles: [{ path: "src/a.js", role: "implementation", why: "handles requests" }],
+      risks: [{ risk: "Compatibility", mitigation: "keep defaults" }],
+      assumptions: [{ text: "Existing API remains stable" }],
+      outOfScope: [{ title: "UI redesign" }],
+    });
+    expect(plan.steps[0]).toBe("Update — service behavior [src/a.js]");
+    expect(plan.candidateFiles[0]).toBe("src/a.js (implementation): handles requests");
+    expect(plan.risks[0]).toBe("Compatibility（缓解：keep defaults）");
+    expect(plan.assumptions).toEqual(["Existing API remains stable"]);
+    expect(plan.outOfScope).toEqual(["UI redesign"]);
+    for (const item of [...plan.steps, ...plan.candidateFiles, ...plan.risks, ...plan.assumptions, ...plan.outOfScope]) expect(item).not.toMatch(/^\s*\{/);
+    expect(plan.summary.length).toBeLessThanOrEqual(1800);
+    expect(plan.summary.endsWith("…")).toBe(true);
+  });
+});
 const { resolveVerificationProfiles } = require("../verification/verificationProfiles");
 const { computeWorkspacePatchState } = require("../tools/diffTool");
 const { createScriptedProvider } = require("../model");
@@ -235,7 +257,7 @@ describe("bounded coding-verify-repair executor", () => {
       (request) => {
         codingTurnOne = request;
         const userMessage = request.messages.find((message) => message.role === "user");
-        expect(userMessage.content).toContain("You can edit inspected files directly using those hashes without re-reading them");
+        expect(userMessage.content).toContain("Do NOT re-read unchanged files already provided in full");
         exploredEvidence = parseExploredEvidenceDigest(userMessage.content);
         const issueService = exploredEvidence.files.find((file) => file.relativePath === "src/services/issueService.js");
         expect(issueService).toMatchObject({ contentHash: expect.any(String), excerpt: expect.any(String) });
