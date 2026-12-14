@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 const { createEventStore } = require("./eventStore");
 const { createRunStore } = require("./runStore");
@@ -88,12 +89,76 @@ function createRunController({
         }
       })
       .finally(() => {
-        activeRuns.delete(runId);
-        pendingApprovals.delete(runId);
+        if (controllers.get(runId) === controller) {
+          activeRuns.delete(runId);
+          controllers.delete(runId);
+        }
       });
     completions.set(runId, completion);
-    completion.finally(() => completions.delete(runId));
+    completion.finally(() => { if (completions.get(runId) === completion) completions.delete(runId); });
     return initialSnapshot;
+  }
+
+  function continueRun(runId, { instruction } = {}) {
+    const snapshot = runStore.get(runId);
+    if (!snapshot) throw httpError(404, "run not found", "RUN_NOT_FOUND");
+    if (typeof instruction !== "string" || !instruction.trim() || instruction.trim().length > 4000) {
+      throw httpError(400, "instruction must be a non-empty string of at most 4000 characters", "INVALID_FOLLOWUP");
+    }
+    const trimmed = instruction.trim();
+    const parkedDelivery = pendingApprovals.get(runId)?.gate === "delivery";
+    if ((!parkedDelivery && (activeRuns.has(runId) || controllers.has(runId)))
+      || !["verified", "awaiting_delivery_approval", "failed", "stalled"].includes(snapshot.status)) {
+      throw httpError(409, "Run is not eligible for follow-up", "RUN_NOT_FOLLOWUP_ELIGIBLE");
+    }
+    if (!snapshot.workspace?.workspacePath || !fs.existsSync(snapshot.workspace.workspacePath)) {
+      throw httpError(409, "Run workspace is unavailable", "WORKSPACE_UNAVAILABLE");
+    }
+
+    const pending = pendingApprovals.get(runId);
+    if (pending?.gate === "delivery") {
+      pendingApprovals.delete(runId);
+      pending.deferred.resolve({ decision: "superseded" });
+    }
+
+    const updatedSnapshot = appendAndReduce(runId, "run.followup", { instruction: trimmed });
+    const controller = new AbortController();
+    controllers.set(runId, controller);
+    activeRuns.add(runId);
+    const request = {
+      requirement: snapshot.requirement,
+      targetPath: snapshot.targetPath,
+      targetKind: snapshot.targetKind,
+      requirePlanApproval: snapshot.requirePlanApproval,
+      requireDeliveryApproval: snapshot.requireDeliveryApproval,
+      taskMode: snapshot.taskMode,
+      metadata: snapshot.metadata || {},
+      followupInstruction: trimmed,
+      existingWorkspace: snapshot.workspace,
+      previousPlan: snapshot.plan,
+      previousMessages: updatedSnapshot.messages,
+    };
+    const context = createExecutionContext(runId, request, controller);
+    const completion = new Promise((resolve) => setImmediate(resolve))
+      .then(() => executeRun(context))
+      .catch((error) => {
+        if (controller.signal.aborted || error?.code === "RUN_CANCELLED") return;
+        const current = runStore.get(runId);
+        if (current && !isTerminal(current.status)) {
+          appendAndReduce(runId, "run.failed", {
+            error: { message: error?.message || String(error), code: error?.code || "RUN_EXECUTION_FAILED" },
+          });
+        }
+      })
+      .finally(() => {
+        if (controllers.get(runId) === controller) {
+          activeRuns.delete(runId);
+          controllers.delete(runId);
+        }
+      });
+    completions.set(runId, completion);
+    completion.finally(() => { if (completions.get(runId) === completion) completions.delete(runId); });
+    return updatedSnapshot;
   }
 
   function createExecutionContext(runId, request, controller) {
@@ -286,6 +351,7 @@ function createRunController({
 
   return {
     startRun,
+    continueRun,
     approveRun,
     commitDelivery,
     cancelRun,

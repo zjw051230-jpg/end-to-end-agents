@@ -48,17 +48,35 @@ function reduceEvent(current, event, payload) {
         requirePlanApproval: payload.requirePlanApproval !== false,
         requireDeliveryApproval: payload.requireDeliveryApproval !== false,
         targetId: payload.targetId || null,
+        ...(payload.targetKind ? { targetKind: payload.targetKind } : {}),
         usage: emptyUsage(),
         artifacts: [],
         approvals: {},
         timeline: [],
         spans: [],
+        followUps: [],
+        messages: [{ role: "user", text: payload.requirement || "", timestamp, seq: event.seq }],
         ...(payload.targetPath ? { targetPath: payload.targetPath } : {}),
         ...(payload.metadata && typeof payload.metadata === "object" ? { metadata: payload.metadata } : {}),
         ...(payload.parentRunId ? { parentRunId: payload.parentRunId } : {}),
       };
     case "workspace.ready":
       return current ? { ...current, workspace: payload.workspace || payload, status: "running" } : current;
+    case "run.followup": {
+      if (!current) return current;
+      const approvals = { ...current.approvals };
+      delete approvals.delivery;
+      const instruction = payload.instruction || "";
+      return {
+        ...current,
+        followUps: [...(current.followUps || []), { seq: event.seq, instruction, timestamp }],
+        messages: [...(current.messages || []), { role: "user", text: instruction, timestamp, seq: event.seq }],
+        status: "running",
+        pendingGate: null,
+        error: null,
+        approvals,
+      };
+    }
     case "baseline.completed":
       return current ? { ...current, baselineReceipt: payload.receipt || payload } : current;
     case "plan.created":
@@ -156,6 +174,9 @@ function reduceEvent(current, event, payload) {
     case "run.verified":
       return current ? {
         ...current,
+        ...(typeof payload.summary === "string" && payload.summary.length > 0
+          ? { messages: appendMessage(current.messages, { role: "assistant", text: String(payload.summary).slice(0, 2000), timestamp, seq: event.seq }) }
+          : {}),
         status: "verified",
         verificationReceipt: payload.verificationReceipt || payload.receipt || null,
         patchSummary: payload.patchSummary || (payload.patchHash ? {
@@ -165,6 +186,9 @@ function reduceEvent(current, event, payload) {
           deletions: number(payload.deletions),
         } : current.patchSummary || null),
       } : current;
+    case "assistant.message":
+      if (!current || typeof payload.text !== "string" || payload.text.length === 0) return current;
+      return { ...current, messages: appendMessage(current.messages, { role: "assistant", text: payload.text.slice(0, 2000), timestamp, seq: event.seq }) };
     case "run.committed":
       return current ? { ...current, status: "committed", delivery: payload.delivery || payload } : current;
     case "run.pr_created":
@@ -180,6 +204,11 @@ function reduceEvent(current, event, payload) {
     default:
       return current;
   }
+}
+
+function appendMessage(messages, message) {
+  const existing = messages || [];
+  return existing.some((entry) => entry.seq === message.seq) ? existing : [...existing, message];
 }
 
 function emptyUsage() {

@@ -53,6 +53,10 @@ export function approveRunGate(runId, payload) {
   return readData(axios.post(`/api/ai/tasks/${runId}/approve`, payload));
 }
 
+export function submitRunFollowup(runId, instruction) {
+  return readData(axios.post(`/api/ai/tasks/${encodeURIComponent(runId)}/followup`, { instruction }));
+}
+
 export function cancelRun(runId, reason) {
   return readData(axios.post(`/api/ai/tasks/${runId}/cancel`, { reason }));
 }

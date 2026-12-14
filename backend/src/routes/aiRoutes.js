@@ -281,6 +281,15 @@ function createAiRouter({ config, taskStore, runController } = {}) {
     }
   });
 
+  router.post("/tasks/:taskId/followup", (req, res, next) => {
+    try {
+      const run = durableRuns.continueRun(req.params.taskId, { instruction: req.body?.instruction });
+      return res.status(202).json({ run, task: run });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
   router.post("/tasks/:taskId/cancel", (req, res, next) => {
     try {
       const result = durableRuns.cancelRun(req.params.taskId, req.body || {});

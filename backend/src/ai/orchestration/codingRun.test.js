@@ -134,6 +134,49 @@ afterEach(() => {
 });
 
 describe("bounded coding-verify-repair executor", () => {
+  it("continues a verified Patchboard run in its original workspace and requires fresh delivery approval", async () => {
+    const harness = createHarness([
+      ...happyTurns(caseInsensitiveSearchLine),
+      readCodingTurn(),
+      (request) => editTurn(request, caseInsensitiveSearchLine, trimmedSearchLine, "followup-edit"),
+      toolTurn("run_verification", { profileId: "full" }, "followup-verification"),
+      toolTurn("finish", {}, "followup-finish"),
+    ]);
+    const initial = harness.controller.startRun({
+      requirement: "Add optional case-insensitive issue title search via a caseInsensitive filter",
+      requirePlanApproval: false,
+      requireDeliveryApproval: true,
+    });
+    await waitForStatus(harness.controller, initial.id, "awaiting_delivery_approval");
+    const before = harness.controller.getRun(initial.id);
+    const oldHash = before.pendingGate.patchHash;
+    const workspacePath = before.workspace.workspacePath;
+    const baseCommit = before.workspace.baseCommit;
+    const previousPatch = harness.controller.eventStore.readArtifact(initial.id, "patch.diff");
+
+    const continued = harness.controller.continueRun(initial.id, { instruction: "Trim surrounding whitespace from the case-insensitive query." });
+    expect(continued.approvals).not.toHaveProperty("delivery");
+    await waitForStatus(harness.controller, initial.id, "awaiting_delivery_approval");
+    const after = harness.controller.getRun(initial.id);
+    expect(after.workspace).toMatchObject({ workspacePath, baseCommit });
+    expect(after.pendingGate.patchHash).not.toBe(oldHash);
+    expect(after.approvals).not.toHaveProperty("delivery");
+    expect(after.patchSummary.patchHash).not.toBe(oldHash);
+    expect(harness.controller.eventStore.readArtifact(initial.id, "patch.diff")).not.toBe(previousPatch);
+    expect(harness.controller.eventStore.readArtifact(initial.id, "patch.diff")).toContain("String(filters.q).trim()");
+    const followupPrompt = harness.provider.requests.at(-4).messages.map((message) => message.content || "").join("\n");
+    expect(followupPrompt).toContain("Original requirement:");
+    expect(followupPrompt).toContain("New user follow-up instruction:");
+    expect(harness.controller.getRun(initial.id).messages.some((message) => message.role === "assistant" && message.seq > before.lastSeq)).toBe(true);
+
+    expect(() => harness.controller.approveRun(initial.id, { gate: "delivery", expectedPatchHash: oldHash }))
+      .toThrow(expect.objectContaining({ code: "STALE_PATCH_HASH" }));
+    harness.controller.approveRun(initial.id, { gate: "delivery", expectedPatchHash: after.pendingGate.patchHash });
+    await harness.controller.waitForIdle(initial.id);
+    expect(harness.controller.getRun(initial.id).status).toBe("verified");
+    expect(harness.provider.requests.at(-4).messages.map((message) => message.content || "").join("\n")).toContain("New user follow-up instruction:");
+  });
+
   it("runs search, read, edit, verification, and finish in an isolated Patchboard workspace", async () => {
     const harness = createHarness(happyTurns(caseInsensitiveSearchLine), { requireDeliveryApproval: true });
     const initial = harness.controller.startRun({

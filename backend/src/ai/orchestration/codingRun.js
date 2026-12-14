@@ -57,6 +57,12 @@ function createCodingRunExecutor({
     };
     try {
       if (signal?.aborted) return { status: "cancelled" };
+      if (request.followupInstruction) {
+        return await executeFollowupRun({
+          context, request, manager, config, targetResolver, profiles, budgets, nowImpl, modelClient: client,
+          maxToolOutputChars, emit, writeArtifact, waitForApproval,
+        });
+      }
       target = targetResolver({ config, projectRoot: config.projectRoot, requestedPath: request.targetPath, requestedKind: request.targetKind });
       workspace = await manager.prepareWorkspace({ runId, target });
       const workspaceRoot = workspace.workspacePath;
@@ -293,6 +299,129 @@ function createCodingRunExecutor({
       return failed;
     }
   };
+}
+
+async function executeFollowupRun({ context, request, manager, config, targetResolver, profiles, budgets, nowImpl, modelClient, maxToolOutputChars, emit, writeArtifact, waitForApproval }) {
+  const { runId, signal } = context;
+  const supplied = request.existingWorkspace;
+  let workspace;
+  try {
+    const registered = manager.getWorkspace?.(runId);
+    if (!supplied?.workspacePath || !registered || !fs.existsSync(supplied.workspacePath)) {
+      throw codedWorkspaceUnavailable();
+    }
+    const suppliedPath = fs.realpathSync(supplied.workspacePath);
+    const registeredPath = fs.realpathSync(registered.workspacePath);
+    if (suppliedPath !== registeredPath || (supplied.baseCommit && supplied.baseCommit !== registered.baseCommit)) {
+      throw codedWorkspaceUnavailable();
+    }
+    workspace = registered;
+    verifyFollowupOwnership(workspace, runId);
+  } catch (error) {
+    if (error?.code === "WORKSPACE_UNAVAILABLE") throw error;
+    throw codedWorkspaceUnavailable();
+  }
+
+  const target = targetResolver({ config, projectRoot: config.projectRoot, requestedPath: request.targetPath, requestedKind: request.targetKind });
+  const workspaceRoot = workspace.workspacePath;
+  const profileSet = profiles || resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
+  const runBudgets = { ...budgets, ...(request.budgets || {}) };
+  const budget = createRunBudget({ ...runBudgets, ...(nowImpl ? { nowImpl } : {}) });
+  const execution = buildExecutionPolicy({
+    workspace,
+    targetKind: target.targetId || target.kind,
+    writablePrefixes: request.writablePrefixes,
+    verificationProfiles: profileSet,
+    budgets: { ...DEFAULT_RUN_BUDGETS, ...runBudgets },
+  });
+  const policy = execution.workspacePolicy;
+  if (workspace.ownershipMarker) policy.forbiddenSegments.add(workspace.ownershipMarker);
+  const taskSpec = buildTaskSpec({ requirement: request.requirement, acceptanceCriteria: request.acceptanceCriteria || [], constraints: request.constraints || [], skillHints: request.skillHints || [] });
+  const repoMap = buildCompactRepoMap({ workspaceRoot, policy, maxChars: request.repoMapMaxChars || 4000 });
+  const workspaceInstructions = loadWorkspaceInstructions({ workspaceRoot, policy, maxChars: 1800 });
+  const patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+  const publicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState });
+  const currentDiff = getGitDiff({ workspaceRoot, baseCommit: workspace.baseCommit, policy, maxLines: 120 });
+  const currentDiffText = String(currentDiff.patchText || "").slice(0, 10000) || "No current diff.";
+  emit("workspace.ready", { workspace: supplied });
+  const verificationRuntime = createToolRuntime({ workspaceRoot, baseCommit: workspace.baseCommit, policy, profiles: profileSet, maxOutputChars: maxToolOutputChars, mode: "coding" });
+  const loopDetector = createLoopDetector();
+  loopDetector.recordPatchHash(patchState.patchHash);
+  const codingMessages = [{
+    role: "user",
+    content: [
+      "Continue the existing task in this same isolated workspace. Preserve all existing edits unless the follow-up requires changing them.",
+      "Use the registered tools to make a focused edit, run the host registered full verification, and finish immediately after it passes. Never execute arbitrary shell commands.",
+      "Efficiency rules: inspect only relevant files, batch related edits, avoid repeated reads and verification runs, and do not reset, replace, or recreate the workspace.",
+      `Original requirement:\n${request.requirement || ""}`,
+      `Current workspace changed files: ${JSON.stringify(publicPatch.changedFiles)}\nCurrent diff summary: ${publicPatch.additions} additions, ${publicPatch.deletions} deletions; patchHash ${patchState.patchHash}.\nBounded current diff:\n${currentDiffText}`,
+      `New user follow-up instruction:\n${request.followupInstruction}`,
+      `Compact repository map:\n${repoMap.text}`,
+      ...(workspaceInstructions ? [`Workspace Instructions (${workspaceInstructions.path}):\n${workspaceInstructions.text}`] : []),
+      ...(request.previousPlan ? [`Previously approved plan:\n${JSON.stringify(request.previousPlan)}`] : []),
+      `Registered verification profiles: ${profileSet.map((profile) => profile.id).join(", ")}`,
+    ].join("\n\n"),
+  }];
+  const verifyBeforeFinish = () => ({
+    ...evaluatePreCompletionChecklist({
+      workspaceRoot,
+      baseCommit: workspace.baseCommit,
+      policy,
+      baselineReceipt: context.getSnapshot()?.verificationReceipt || context.getSnapshot()?.latestVerificationReceipt || null,
+      latestVerificationReceipt: verificationRuntime.getLatestVerificationReceipt(),
+    }),
+    receipt: verificationRuntime.getLatestVerificationReceipt(),
+  });
+  const onMutation = () => {
+    const nextPatchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+    const nextPublicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState: nextPatchState });
+    emit("patch.updated", { patchHash: nextPatchState.patchHash, changedFiles: nextPublicPatch.changedFiles, additions: nextPublicPatch.additions, deletions: nextPublicPatch.deletions });
+    return { patchState: nextPatchState, loopDetection: loopDetector.recordPatchHash(nextPatchState.patchHash) };
+  };
+  const result = await runBoundedAgentLoop({
+    phase: "coding", messages: codingMessages, modelClient,
+    toolRuntime: verificationRuntime, budget, loopDetector, emit, signal, verifyBeforeFinish, onMutation,
+    verificationProfileIds: ["full"],
+  });
+  if (signal?.aborted || result.status === "cancelled") return { status: "cancelled" };
+  const finalPatchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+  const finalPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState: finalPatchState });
+  const verificationReceipt = verificationRuntime.getLatestVerificationReceipt();
+  writeArtifact("patch.diff", finalPatch.patchText);
+  writeArtifact("verification.json", { verificationReceipt, checklist: sanitizeChecklist(result.checklist, workspaceRoot, policy), budget: budget.snapshot() });
+  if (result.status !== "verified") {
+    if (result.status === "stalled") {
+      emit("run.stalled", { error: { code: "AGENT_LOOP_STALLED", reason: result.reason, detail: result.detail }, evidence: { patchHash: finalPatchState.patchHash, changedFiles: finalPatch.changedFiles, budget: budget.snapshot() } });
+      return { ...result, patchState: finalPatchState };
+    }
+    return failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The follow-up coding loop did not verify successfully", { ...result, evidence: { patchHash: finalPatchState.patchHash, changedFiles: finalPatch.changedFiles, budget: budget.snapshot() } }, config);
+  }
+  const summary = result.summary || "Follow-up verified.";
+  emit("run.verified", {
+    verificationReceipt: result.receipt || verificationReceipt,
+    patchSummary: { patchHash: finalPatchState.patchHash, changedFiles: finalPatch.changedFiles, additions: finalPatch.additions, deletions: finalPatch.deletions },
+    summary,
+  });
+  if (request.requireDeliveryApproval !== false && typeof waitForApproval === "function") {
+    const approval = await waitForApproval("delivery", { patchHash: finalPatchState.patchHash, summary });
+    if (signal?.aborted || approval?.decision === "reject" || approval?.decision === "superseded") return { status: signal?.aborted ? "cancelled" : "verified", patchState: finalPatchState, verificationReceipt };
+  }
+  return { status: "verified", patchState: finalPatchState, verificationReceipt, checklist: result.checklist, budget: budget.snapshot() };
+}
+
+function verifyFollowupOwnership(workspace, runId) {
+  if (!workspace?.workspacePath || !workspace.ownershipMarker || !workspace.ownershipToken) throw codedWorkspaceUnavailable();
+  const markerPath = path.join(workspace.workspacePath, workspace.ownershipMarker);
+  let marker;
+  try { marker = JSON.parse(fs.readFileSync(markerPath, "utf8")); } catch { throw codedWorkspaceUnavailable(); }
+  if (marker.runId !== runId || marker.ownershipToken !== workspace.ownershipToken) throw codedWorkspaceUnavailable();
+}
+
+function codedWorkspaceUnavailable() {
+  const error = new Error("Run workspace is unavailable or is not owned by this run");
+  error.code = "WORKSPACE_UNAVAILABLE";
+  error.statusCode = 409;
+  return error;
 }
 
 function parseAgentPlan(text, requirement = "") {

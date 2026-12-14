@@ -589,6 +589,61 @@ describe("durable run runtime", () => {
     }
   });
 
+  test("continueRun records a follow-up, clears delivery approval, and rejects ineligible requests", async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), "durable-followup-workspace-"));
+    let executions = 0;
+    const harness = createHarness({ executeRun: async (context) => {
+      executions += 1;
+      if (executions === 1) {
+        context.emit("workspace.ready", { workspace: { workspacePath, baseCommit: "base" } });
+        context.emit("patch.updated", { patchHash: "old-hash" });
+        context.emit("run.verified", { summary: "Initial verified", patchHash: "old-hash" });
+      } else {
+        expect(context.request.followupInstruction).toBe("Add a regression test");
+        expect(context.request.existingWorkspace.workspacePath).toBe(workspacePath);
+        context.emit("run.verified", { summary: "Follow-up verified", patchHash: "new-hash" });
+      }
+    } });
+    try {
+      const run = harness.runController.startRun({ requirement: "Improve behavior", requireDeliveryApproval: false });
+      await harness.runController.waitForIdle(run.id);
+      harness.runController.approveRun(run.id, { gate: "delivery", expectedPatchHash: "old-hash" });
+      expect(harness.runController.getRun(run.id).approvals.delivery.patchHash).toBe("old-hash");
+
+      const continued = harness.runController.continueRun(run.id, { instruction: "  Add a regression test  " });
+      expect(continued.status).toBe("running");
+      expect(continued.followUps.at(-1)).toMatchObject({ instruction: "Add a regression test" });
+      expect(continued.approvals).not.toHaveProperty("delivery");
+      await harness.runController.waitForIdle(run.id);
+      expect(harness.runController.getRun(run.id).messages.map((message) => message.text)).toEqual([
+        "Improve behavior", "Initial verified", "Add a regression test", "Follow-up verified",
+      ]);
+      expect(harness.eventStore.readEvents(run.id).map((event) => event.type)).toContain("run.followup");
+      expect(() => harness.runController.continueRun(run.id, { instruction: "   " })).toThrow(expect.objectContaining({ statusCode: 400, code: "INVALID_FOLLOWUP" }));
+
+      for (const status of ["committed", "cancelled", "running"]) {
+        const id = `ineligible-${status}`;
+        harness.eventStore.append(id, "run.created", { requirement: "x" });
+        if (status === "committed") harness.eventStore.append(id, "run.committed", {});
+        else if (status === "cancelled") harness.eventStore.append(id, "run.cancelled", {});
+        else harness.eventStore.append(id, "workspace.ready", { workspace: { workspacePath } });
+        harness.runStore.replayFromEvents(id);
+        expect(() => harness.runController.continueRun(id, { instruction: "Continue" }))
+          .toThrow(expect.objectContaining({ statusCode: 409, code: "RUN_NOT_FOLLOWUP_ELIGIBLE" }));
+      }
+      const missing = "missing-workspace";
+      harness.eventStore.append(missing, "run.created", { requirement: "x" });
+      harness.eventStore.append(missing, "workspace.ready", { workspace: { workspacePath: path.join(workspacePath, "gone") } });
+      harness.eventStore.append(missing, "run.verified", {});
+      harness.runStore.replayFromEvents(missing);
+      expect(() => harness.runController.continueRun(missing, { instruction: "Continue" }))
+        .toThrow(expect.objectContaining({ statusCode: 409, code: "WORKSPACE_UNAVAILABLE" }));
+    } finally {
+      cleanup(harness);
+      fs.rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   test("event store validates ids and artifact paths and tolerates a truncated final event", () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "durable-event-store-"));
     const runsDir = path.join(projectRoot, ".ai-runs");
