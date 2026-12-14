@@ -1233,7 +1233,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         <div className={`coding-workbench-grid${mode === "live" && activeRun && diffDrawerOpen ? " coding-workbench-grid--with-diff" : ""}`}>
           <aside className="workbench-left-rail" aria-label="任务历史">
             <button className="new-run-button" type="button" onClick={startNewRun}>+ 新建任务</button>
-            <div className="rail-demo-group" aria-label="评委演示"><strong>评委演示</strong>{demoPresets.map((preset) => <button type="button" key={preset.id} className={mode === "demo" && demoPlayback.scenario?.id === preset.id ? "active" : ""} aria-pressed={mode === "demo" && demoPlayback.scenario?.id === preset.id} onClick={() => handleRailDemoClick(preset.id)}>{preset.label}</button>)}</div>
+            <div className="rail-demo-group" aria-label="典型案例"><strong>典型案例</strong>{demoPresets.map((preset) => <button type="button" key={preset.id} className={mode === "demo" && demoPlayback.scenario?.id === preset.id ? "active" : ""} aria-pressed={mode === "demo" && demoPlayback.scenario?.id === preset.id} onClick={() => handleRailDemoClick(preset.id)}>{preset.label}</button>)}</div>
             <div className="run-history-heading">历史任务</div>
             {runs.length === 0 ? (
               <p className="rail-empty">暂无历史任务</p>
@@ -1466,14 +1466,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
                     </div>
                   )}
-                  {armedDemoScenario && <div className="armed-demo-banner" role="status"><span>已载入「{armedDemoScenario.title}」成功录像 · 点击「模拟执行」离线回放完整时间线，不耗 API 额度</span><button type="button" onClick={returnToLiveDraft}>切回真实执行</button></div>}
+                  {armedDemoScenario && <div className="armed-demo-banner" role="status"><span>已载入「{armedDemoScenario.title}」执行记录 · 点击「模拟执行」回放完整流程</span><button type="button" onClick={returnToLiveDraft}>切换实时执行</button></div>}
                   <div className="composer-footer">
                     <button className="settings-toggle" type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}><SettingsSlidersIcon size={16} />运行设置 <span className="target-chip" aria-hidden="true">{selectedTargetMode === "custom" ? (targetPath.split(/[\\/]/).filter(Boolean).pop() || "自定义") : "Patchboard"}</span><span aria-hidden="true">{settingsOpen ? "⌃" : "⌄"}</span></button>
                     <div className="composer-submit-tools"><VoiceInputButton voice={composerVoice} /><kbd>⌘↵</kbd><button className={`button button-primary run-start-button${armedDemoScenario ? " run-start-button--demo" : ""}`} type="submit" disabled={armedDemoScenario ? !armedDemoScenario.requirement.trim() : submitting || !requirement.trim()}>{armedDemoScenario ? <><span aria-hidden="true">▶</span>模拟执行</> : <>{submitting ? "正在启动…" : "开始执行"}<ArrowUpIcon size={16} /></>}</button></div>
                   </div>
                   {composerVoice.error && <div className="voice-error" role="status"><span>{composerVoice.error}</span><button type="button" aria-label="关闭语音提示" onClick={composerVoice.clearError}>×</button></div>}
                 </form>
-                <section className="demo-preset-strip" aria-label="评委演示预设"><header><strong>评委演示（离线预制，不耗额度）</strong><span>{armedDemoId ? "已载入输入框，再点「模拟执行」离线播录像" : "点击载入输入框，再点「模拟执行」离线播录像"}</span></header><div>{demoPresets.map((preset) => <button className={`demo-preset-button${armedDemoId === preset.id ? " is-armed" : ""}`} type="button" key={preset.id} aria-pressed={armedDemoId === preset.id} onClick={() => armDemoPreset(preset.id)}>{preset.label}{armedDemoId === preset.id && <small className="demo-armed-pill">已载入</small>}{preset.id === "demo-bugfix" ? <small>（搜索忽略大小写）</small> : preset.id === "demo-cross-stack" ? <small>（新增优先级 + 自动修复）</small> : <small>（范围约定 + 二轮追问）</small>}</button>)}</div></section>
+                <section className="demo-preset-strip" aria-label="典型案例"><header><strong>典型案例</strong><span>{armedDemoId ? "已载入输入框，点击「模拟执行」回放完整流程" : "点击载入案例需求，通过「模拟执行」体验完整链路"}</span></header><div>{demoPresets.map((preset) => <button className={`demo-preset-button${armedDemoId === preset.id ? " is-armed" : ""}`} type="button" key={preset.id} aria-pressed={armedDemoId === preset.id} onClick={() => armDemoPreset(preset.id)}>{preset.label}{armedDemoId === preset.id && <small className="demo-armed-pill">已载入</small>}{preset.id === "demo-bugfix" ? <small>搜索忽略大小写</small> : preset.id === "demo-cross-stack" ? <small>新增优先级 · 自动修复</small> : <small>范围约定 · 多轮迭代</small>}</button>)}</div></section>
                 {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
                 <div className="starter-examples" aria-label="任务示例">
                   {starterExamples.map((example) => (

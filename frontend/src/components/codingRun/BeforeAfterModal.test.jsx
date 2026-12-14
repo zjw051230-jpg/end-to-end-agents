@@ -18,9 +18,9 @@ describe("BeforeAfterModal", () => {
     const rendered = render(<BeforeAfterModal open scenario={scenarioData} snapshot={{ hasPatchAtCursor: true }} onClose={onClose} />);
     const dialog = screen.getByRole("dialog", { name: /精准修复/ });
     expect(dialog.getAttribute("aria-modal")).toBe("true");
-    expect(screen.getByRole("tab", { name: "模拟界面对比" }).getAttribute("aria-selected")).toBe("true");
-    fireEvent.keyDown(screen.getByRole("tab", { name: "模拟界面对比" }), { key: "ArrowRight" });
-    expect(screen.getByRole("tab", { name: "代码与测试对比" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "效果对比" }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(screen.getByRole("tab", { name: "效果对比" }), { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: "代码与测试" }).getAttribute("aria-selected")).toBe("true");
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
     rendered.rerender(<BeforeAfterModal open={false} scenario={scenarioData} snapshot={{ hasPatchAtCursor: true }} onClose={onClose} />);
@@ -45,7 +45,7 @@ describe("BeforeAfterModal", () => {
 
     const onOpenFullDiff = vi.fn();
     const second = render(<BeforeAfterModal open scenario={scenario("demo-cross-stack")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} onOpenFullDiff={onOpenFullDiff} />);
-    fireEvent.click(screen.getByRole("tab", { name: "代码与测试对比" }));
+    fireEvent.click(screen.getByRole("tab", { name: "代码与测试" }));
     fireEvent.click(screen.getByRole("button", { name: /打开完整代码 Diff/ }));
     expect(onOpenFullDiff).toHaveBeenCalledOnce();
     second.rerender(<BeforeAfterModal open={false} scenario={scenario("demo-cross-stack")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} onOpenFullDiff={onOpenFullDiff} />);
@@ -62,7 +62,7 @@ describe("BeforeAfterModal", () => {
     fields.forEach((field) => fireEvent.change(field, { target: { value: "REQUEST" } }));
     expect(screen.getAllByText("0 条匹配")).toHaveLength(1);
     expect(screen.getAllByText("2 条匹配")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "重置演示输入" }));
+    fireEvent.click(screen.getByRole("button", { name: "重置" }));
     expect(screen.getAllByRole("textbox", { name: "搜索任务" })[0].value).toBe("Dashboard");
     expect(screen.getAllByText("1 条匹配")).toHaveLength(1);
   });
@@ -101,10 +101,10 @@ describe("BeforeAfterModal", () => {
   test("uses honest labels and gates full diff until the patch exists", () => {
     const onOpenFullDiff = vi.fn();
     const { rerender } = renderModal("demo-cross-stack", { hasPatchAtCursor: false }, { onOpenFullDiff });
-    expect(screen.getAllByText("模拟界面").length).toBeGreaterThan(0);
-    fireEvent.click(screen.getByRole("tab", { name: "代码与测试对比" }));
-    expect(screen.getAllByText("预设验证记录")).toHaveLength(2);
-    expect(screen.getByText("目标效果预览（当前步骤尚未生成补丁）")).toBeTruthy();
+    expect(screen.getAllByText("交互预览").length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("tab", { name: "代码与测试" }));
+    expect(screen.getAllByText("测试回执")).toHaveLength(2);
+    expect(screen.getByText("补丁生成后可查看完整代码 Diff")).toBeTruthy();
     const diffButton = screen.getByRole("button", { name: /打开完整代码 Diff/ });
     expect(diffButton.disabled).toBe(true);
     rerender(<BeforeAfterModal open scenario={scenario("demo-cross-stack")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} onOpenFullDiff={onOpenFullDiff} />);
@@ -115,12 +115,12 @@ describe("BeforeAfterModal", () => {
 
   test("renders the explicit evidence counts and scope notes for demos 2 and 3", () => {
     const { rerender } = renderModal("demo-cross-stack");
-    fireEvent.click(screen.getByRole("tab", { name: "代码与测试对比" }));
+    fireEvent.click(screen.getByRole("tab", { name: "代码与测试" }));
     expect(screen.getByText(/40\/42 通过：字段键序与默认值断言失败/)).toBeTruthy();
     expect(screen.getByText(/44\/44 通过 · 312 ms/)).toBeTruthy();
     expect(screen.getByText(/测试总数从 42 增至 44/)).toBeTruthy();
     rerender(<BeforeAfterModal open scenario={scenario("demo-vague-followup")} snapshot={{ hasPatchAtCursor: true }} onClose={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: "代码与测试对比" }));
+    fireEvent.click(screen.getByRole("tab", { name: "代码与测试" }));
     expect(screen.getByText(/38\/38 通过 · 第一代审批待提交/)).toBeTruthy();
     expect(screen.getByText(/40\/40 通过 · 第二代补丁/)).toBeTruthy();
     expect(screen.getByText(/第一代 38\/38 通过后/)).toBeTruthy();

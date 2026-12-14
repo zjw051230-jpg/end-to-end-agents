@@ -52,6 +52,8 @@ describe("curated demo fixtures", () => {
       expect(scenario.beforeAfter.editStepIndex).toBe(2);
       expect(scenario.beforeAfter.evidenceComparison.testExpansionNote).toBeTruthy();
     }
+    const scenarioCopy = DEMO_SCENARIOS.flatMap((scenario) => [scenario.title, scenario.subtitle, scenario.requirement, ...scenario.steps.flatMap((step) => [step.timelineLabel, step.judgeNote?.headline, step.judgeNote?.summary, step.judgeNote?.mechanism, step.judgeNote?.moduleRef, step.judgeNote?.highlight])]).join(" ");
+    expect(scenarioCopy).not.toMatch(/评委|不耗额度|离线预制|仅作模拟|不执行 Git/);
     expect(DEMO_SCENARIOS.every((scenario) => scenario.steps.reduce((sum, step) => sum + step.delayMs, 0) <= 35000)).toBe(true);
     for (const scenario of DEMO_SCENARIOS) {
       const final = projectDemoSnapshot(scenario, scenario.steps.length - 1);

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { MicIcon } from "./StudioIcons";
 
-const unsupportedHint = "当前浏览器暂不支持语音输入，建议使用 Chrome 或 Edge";
+const unsupportedHint = "当前浏览器不支持语音输入";
 
 export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
   const recognitionRef = useRef(null);
@@ -76,8 +76,8 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
         if (activeSessionIdRef.current !== sessionId || recognitionRef.current !== recognition) return;
         const code = event?.error;
         setError(code === "not-allowed" || code === "service-not-allowed"
-          ? "未获取麦克风权限，请在浏览器地址栏允许麦克风访问"
-          : code === "no-speech" ? "未检测到语音输入，请重试" : "语音输入暂时不可用，请重试");
+          ? "未开启麦克风权限，请在地址栏中允许访问"
+          : code === "no-speech" ? "未检测到语音，请重试" : "语音输入暂不可用，请重试");
       };
       recognition.onend = () => {
         if (activeSessionIdRef.current !== sessionId || recognitionRef.current !== recognition) return;
@@ -94,7 +94,7 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
     } catch {
       if (recognitionRef.current === recognition) recognitionRef.current = null;
       setListening(false);
-      setError("语音输入暂时不可用，请重试");
+      setError("语音输入暂不可用，请重试");
     }
   }, [abortSession, lang]);
 
@@ -121,7 +121,7 @@ export function useVoiceInput({ lang = "zh-CN", onTranscript } = {}) {
 export function VoiceInputButton({ voice, className = "" }) {
   const wave = (className = "") => React.createElement("span", { className: `voice-wave ${className}`.trim(), "aria-hidden": "true" }, [0, 1, 2].map((key) => React.createElement("i", { key })));
   return React.createElement("span", { className: `voice-control${voice.listening ? " is-listening" : ""} ${className}`.trim() },
-    voice.listening && React.createElement("span", { className: "voice-feedback", "aria-live": "polite" }, wave(), React.createElement("span", null, `正在聆听${voice.interimText ? ` · ${voice.interimText}` : "…"}`)),
+    voice.listening && React.createElement("span", { className: "voice-feedback", "aria-live": "polite" }, wave(), React.createElement("span", null, `聆听中${voice.interimText ? ` · ${voice.interimText}` : "…"}`)),
     React.createElement("button", { className: "voice-input-button", type: "button", "aria-label": voice.listening ? "停止语音输入" : "语音输入", "aria-pressed": voice.listening, title: voice.listening ? "停止语音输入" : "语音输入", onClick: voice.toggle },
       React.createElement(MicIcon), voice.listening && wave("voice-wave--button")));
 }
