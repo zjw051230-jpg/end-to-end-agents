@@ -57,9 +57,9 @@ export function projectDemoSnapshot(scenario, cursor) {
         const eventGeneration = item.payload.reviewGeneration ?? receipt.reviewGeneration;
         const patchHash = receipt.patchHash || item.payload.patchHash;
         const currentPatchHash = run.patchSummary?.patchHash;
-        const hasExplicitGeneration = eventGeneration !== undefined && eventGeneration !== null && Number.isFinite(Number(eventGeneration));
+        const hasExplicitGeneration = Number.isInteger(eventGeneration);
         const isCurrentVerification = Boolean(currentPatchHash && patchHash && patchHash === currentPatchHash
-          && hasExplicitGeneration && Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1));
+          && hasExplicitGeneration && eventGeneration === Number(run.reviewGeneration || currentGeneration || 1));
         if (!isCurrentVerification) continue;
         run.latestVerificationReceipt = clone(receipt);
         if (receipt.passed === true) verifiedPatchHash = currentPatchHash;
@@ -76,9 +76,9 @@ export function projectDemoSnapshot(scenario, cursor) {
         const payload = clone(item.payload);
         const currentPatchHash = run.patchSummary?.patchHash;
         const eventGeneration = payload.reviewGeneration;
-        const hasExplicitGeneration = eventGeneration !== undefined && eventGeneration !== null && Number.isFinite(Number(eventGeneration));
+        const hasExplicitGeneration = Number.isInteger(eventGeneration);
         const isCurrentPreview = Boolean(currentPatchHash && payload.patchHash && payload.patchHash === currentPatchHash
-          && hasExplicitGeneration && Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1)
+          && hasExplicitGeneration && eventGeneration === Number(run.reviewGeneration || currentGeneration || 1)
           && verifiedPatchHash === currentPatchHash);
         if (isCurrentPreview) preview = payload;
       }

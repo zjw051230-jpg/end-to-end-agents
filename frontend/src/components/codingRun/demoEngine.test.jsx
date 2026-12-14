@@ -114,30 +114,44 @@ describe("curated demo fixtures", () => {
     expect(afterFailedReceipt.delivery.status).toBe("pending_verification");
   });
 
-  test("rejects same-hash verification/preview without reviewGeneration and keeps valid preview intact after stale preview", () => {
+  test("rejects missing or malformed reviewGeneration for verification/preview and preserves valid preview against stale preview", () => {
     const hash = "sha256:explicit-gen-hash";
     const event = (type, seq, payload) => ({ seq, timestamp: "2026-04-15T10:00:00Z", type, payload });
     const scenario = {
       id: "explicit-generation-binding", requirement: "explicit reviewGeneration", steps: [
-        { id: "missing-gen", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
-          judgeNote: { summary: "Missing generation events" },
-          statePatch: { status: "verified", reviewGeneration: 2, patchSummary: { patchHash: hash, changedFiles: ["src/a.js"] }, patchText: "diff --git a/src/a.js b/src/a.js" },
+        { id: "bad-verify-gen", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
+          judgeNote: { summary: "Missing/malformed verification generation" },
+          statePatch: { status: "verified", reviewGeneration: 1, patchSummary: { patchHash: hash, changedFiles: ["src/a.js"] }, patchText: "diff --git a/src/a.js b/src/a.js" },
           events: [
             event("verification.completed", 1, { receipt: { passed: true, patchHash: hash } }),
-            event("delivery.preview_ready", 2, { patchHash: hash, checklist: { ready: true } }),
+            event("verification.completed", 2, { reviewGeneration: true, receipt: { passed: true, patchHash: hash } }),
+            event("verification.completed", 3, { reviewGeneration: [1], receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 4, { reviewGeneration: 1, patchHash: hash, checklist: { ready: true, tag: "blocked" } }),
+          ] },
+        { id: "bad-preview-gen", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
+          judgeNote: { summary: "Valid verification with missing/malformed preview generation" },
+          statePatch: { status: "verified", reviewGeneration: 1 },
+          events: [
+            event("verification.completed", 5, { reviewGeneration: 1, receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 6, { patchHash: hash, checklist: { ready: true, tag: "missing" } }),
+            event("delivery.preview_ready", 7, { reviewGeneration: true, patchHash: hash, checklist: { ready: true, tag: "bool" } }),
+            event("delivery.preview_ready", 8, { reviewGeneration: [1], patchHash: hash, checklist: { ready: true, tag: "array" } }),
           ] },
         { id: "valid-then-stale", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
           judgeNote: { summary: "Valid preview followed by stale preview" },
           statePatch: { status: "awaiting_delivery_approval", reviewGeneration: 2 },
           events: [
-            event("verification.completed", 3, { reviewGeneration: 2, receipt: { passed: true, patchHash: hash } }),
-            event("delivery.preview_ready", 4, { reviewGeneration: 2, patchHash: hash, checklist: { ready: true } }),
-            event("delivery.preview_ready", 5, { reviewGeneration: 1, patchHash: hash, checklist: { ready: true } }),
+            event("verification.completed", 9, { reviewGeneration: 2, receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 10, { reviewGeneration: 2, patchHash: hash, checklist: { ready: true, tag: "current" } }),
+            event("delivery.preview_ready", 11, { reviewGeneration: 1, patchHash: hash, checklist: { ready: true, tag: "stale" } }),
           ] },
       ],
     };
     expect(projectDemoSnapshot(scenario, 0).delivery.checklist.ready).toBe(false);
-    expect(projectDemoSnapshot(scenario, 1).delivery.checklist.ready).toBe(true);
+    expect(projectDemoSnapshot(scenario, 1).delivery.checklist.ready).toBe(false);
+    const valid = projectDemoSnapshot(scenario, 2);
+    expect(valid.delivery.checklist.ready).toBe(true);
+    expect(valid.delivery.checklist.tag).toBe("current");
   });
 });
 
