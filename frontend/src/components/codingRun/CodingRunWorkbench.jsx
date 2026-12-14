@@ -430,7 +430,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [followupStreamNonce, setFollowupStreamNonce] = useState(0);
   const requirementRef = useRef(null);
   const followupRef = useRef(null);
-  const appendRequirementTranscript = useCallback((text) => setRequirement((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`), []);
+  const appendRequirementTranscript = useCallback((text) => {
+    draftRevisionRef.current += 1;
+    setRequirement((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`);
+  }, []);
   const appendFollowupTranscript = useCallback((text) => setFollowupInstruction((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`), []);
   const composerVoice = useVoiceInput({ onTranscript: appendRequirementTranscript });
   const followupVoice = useVoiceInput({ onTranscript: appendFollowupTranscript });
@@ -455,6 +458,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const followupOperationRef = useRef(0);
   const actionOperationRef = useRef(0);
   const liveSelectionRevisionRef = useRef(0);
+  const draftRevisionRef = useRef(0);
   const pendingCreatedTaskIdRef = useRef(null);
   const initialLiveSelectionDoneRef = useRef(false);
   const deferredInitialLiveSelectionRef = useRef(false);
@@ -764,7 +768,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     latestCreateOperationRef.current = operationId;
     liveSelectionRevisionRef.current += 1;
     const selectionRevision = liveSelectionRevisionRef.current;
-    const submittedRequirement = requirement.trim();
+    const draftRevision = draftRevisionRef.current;
     submittingRef.current = true;
     setSubmitting(true);
     setLoadError("");
@@ -783,7 +787,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         const codingRun = { kind: "coding_run", ...newRun };
         setRuns((current) => [codingRun, ...current.filter((run) => run.id !== codingRun.id)]);
         if (modeRef.current === "demo") {
-          if (liveSelectionRevisionRef.current === selectionRevision) pendingCreatedTaskIdRef.current = { id: codingRun.id, revision: selectionRevision, requirement: submittedRequirement };
+          if (liveSelectionRevisionRef.current === selectionRevision) pendingCreatedTaskIdRef.current = { id: codingRun.id, revision: selectionRevision, draftRevision };
         } else if (modeRef.current === "live" && latestCreateOperationRef.current === operationId && liveSelectionRevisionRef.current === selectionRevision) {
           runGenerationRef.current += 1;
           selectedRunIdRef.current = codingRun.id;
@@ -791,10 +795,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
           setActiveRun(codingRun);
           setTraceOpen(false);
           setDiffDrawerOpen(false);
-          setRequirement((current) => current.trim() === submittedRequirement ? "" : current);
+          if (draftRevisionRef.current === draftRevision) setRequirement("");
         }
       }
-      if (modeRef.current === "live" && latestCreateOperationRef.current === operationId && liveSelectionRevisionRef.current === selectionRevision && requirementRef.current?.value.trim() === submittedRequirement) setRequirement("");
     } catch (requestError) {
       if (modeRef.current === "live" && runGenerationRef.current === generation) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to start the run");
     } finally {
@@ -970,6 +973,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setFollowupSubmitting(false);
     setLoadError("");
     setActionLoading(false);
+    draftRevisionRef.current += 1;
     setRequirement("");
     setSelectedStarter("");
     setActiveSection("runs");
@@ -1058,7 +1062,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         activeRunRef.current = target;
         selectedRunIdRef.current = target.id;
         setActiveRun(target);
-        if (pending?.requirement) setRequirement((current) => current.trim() === pending.requirement ? "" : current);
+        if (pending && pending.draftRevision === draftRevisionRef.current) setRequirement("");
         if (modeRef.current !== "live" || runGenerationRef.current !== generation || liveSelectionRevisionRef.current !== selectionRevision || selectedRunIdRef.current !== target.id) return;
         fetchTask(target.id).then((response) => {
           const snapshot = runFromResponse(response);
@@ -1132,6 +1136,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setActiveRun(null);
     activeRunRef.current = null;
     selectedRunIdRef.current = null;
+    draftRevisionRef.current += 1;
     setRequirement(failedRequirement);
     setSelectedStarter("");
     const historicalTarget = run.targetPath ?? run.request?.targetPath ?? run.metadata?.requestSettings?.targetPath;
@@ -1372,7 +1377,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                     id="autonomous-requirement"
                     aria-label="Autonomous requirement"
                     value={requirement}
-                    onChange={(event) => { setRequirement(event.target.value); setSelectedStarter(""); }}
+                    onChange={(event) => { draftRevisionRef.current += 1; setRequirement(event.target.value); setSelectedStarter(""); }}
                     onKeyDown={(event) => {
                       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                         event.preventDefault();
@@ -1409,7 +1414,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                 {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
                 <div className="starter-examples" aria-label="任务示例">
                   {starterExamples.map((example) => (
-                    <button key={example.title} type="button" aria-label={example.title} className={selectedStarter === example.title ? "selected" : ""} onClick={() => { setRequirement(example.requirement); setSelectedStarter(example.title); requirementRef.current?.focus(); }}>
+                    <button key={example.title} type="button" aria-label={example.title} className={selectedStarter === example.title ? "selected" : ""} onClick={() => { draftRevisionRef.current += 1; setRequirement(example.requirement); setSelectedStarter(example.title); requirementRef.current?.focus(); }}>
                       <span className="starter-icon">{[<SearchIcon key="search" />, <FlagIcon key="flag" />, <ListSortIcon key="sort" />, <ArchiveStatsIcon key="archive" />][starterExamples.indexOf(example)]}</span><span className="starter-copy"><strong>{example.title}</strong><span>{example.requirement}</span></span><ArrowRightIcon className="starter-arrow" size={16} />
                     </button>
                   ))}

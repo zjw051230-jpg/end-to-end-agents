@@ -33,11 +33,13 @@ describe("curated demo fixtures", () => {
             const receipt = item.payload?.receipt || item.payload;
             expect(receipt.patchHash || item.payload?.patchHash).toBe(currentPatchHash);
             const eventGeneration = item.payload.reviewGeneration ?? receipt.reviewGeneration;
-            if (eventGeneration !== undefined) expect(Number(eventGeneration)).toBe(currentReviewGeneration);
+            expect(eventGeneration).toBeDefined();
+            expect(Number(eventGeneration)).toBe(currentReviewGeneration);
           }
           if (item.type === "delivery.preview_ready") {
             expect(item.payload.patchHash).toBe(currentPatchHash);
-            if (item.payload.reviewGeneration !== undefined) expect(Number(item.payload.reviewGeneration)).toBe(currentReviewGeneration);
+            expect(item.payload.reviewGeneration).toBeDefined();
+            expect(Number(item.payload.reviewGeneration)).toBe(currentReviewGeneration);
           }
         }
       }
@@ -110,6 +112,32 @@ describe("curated demo fixtures", () => {
     const afterFailedReceipt = projectDemoSnapshot(scenario, 1);
     expect(afterFailedReceipt.delivery.checklist.ready).toBe(false);
     expect(afterFailedReceipt.delivery.status).toBe("pending_verification");
+  });
+
+  test("rejects same-hash verification/preview without reviewGeneration and keeps valid preview intact after stale preview", () => {
+    const hash = "sha256:explicit-gen-hash";
+    const event = (type, seq, payload) => ({ seq, timestamp: "2026-04-15T10:00:00Z", type, payload });
+    const scenario = {
+      id: "explicit-generation-binding", requirement: "explicit reviewGeneration", steps: [
+        { id: "missing-gen", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
+          judgeNote: { summary: "Missing generation events" },
+          statePatch: { status: "verified", reviewGeneration: 2, patchSummary: { patchHash: hash, changedFiles: ["src/a.js"] }, patchText: "diff --git a/src/a.js b/src/a.js" },
+          events: [
+            event("verification.completed", 1, { receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 2, { patchHash: hash, checklist: { ready: true } }),
+          ] },
+        { id: "valid-then-stale", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
+          judgeNote: { summary: "Valid preview followed by stale preview" },
+          statePatch: { status: "awaiting_delivery_approval", reviewGeneration: 2 },
+          events: [
+            event("verification.completed", 3, { reviewGeneration: 2, receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 4, { reviewGeneration: 2, patchHash: hash, checklist: { ready: true } }),
+            event("delivery.preview_ready", 5, { reviewGeneration: 1, patchHash: hash, checklist: { ready: true } }),
+          ] },
+      ],
+    };
+    expect(projectDemoSnapshot(scenario, 0).delivery.checklist.ready).toBe(false);
+    expect(projectDemoSnapshot(scenario, 1).delivery.checklist.ready).toBe(true);
   });
 });
 

@@ -1418,4 +1418,68 @@ describe("CodingRunWorkbench", () => {
     expect(fetchRunEvents).toHaveBeenCalledTimes(eventCalls + 1);
     expect(sources[0].closed).toBe(true);
   });
+
+  test("late create after exit reconciliation preserves a newer draft with the same trimmed text", async () => {
+    let resolveCreate;
+    submitAutonomousRun.mockReturnValueOnce(new Promise((resolve) => { resolveCreate = resolve; }));
+    fetchTasks.mockResolvedValue({ tasks: [] });
+    const first = render(<CodingRunWorkbench />);
+    const composer = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.change(composer, { target: { value: "Fix search case" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出演示" }));
+    const returnedComposer = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.change(returnedComposer, { target: { value: "  Fix search case  " } });
+    await act(async () => resolveCreate({}));
+    expect(screen.getByLabelText("Autonomous requirement").value).toBe("  Fix search case  ");
+    first.unmount();
+
+    let resolveCreate2;
+    submitAutonomousRun.mockReturnValueOnce(new Promise((resolve) => { resolveCreate2 = resolve; }));
+    render(<CodingRunWorkbench />);
+    const composer2 = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.change(composer2, { target: { value: "Keep edited spacing" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出演示" }));
+    fireEvent.click(await screen.findByRole("button", { name: "+ 新建任务" }));
+    fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "  Keep edited spacing  " } });
+    const created2 = createRun({ id: "same-trim-2", requirement: "Keep edited spacing", status: "running" });
+    await act(async () => resolveCreate2({ run: created2 }));
+    expect(await screen.findByRole("button", { name: /选择任务：Keep edited spacing/ })).toBeTruthy();
+    expect(screen.getByLabelText("Autonomous requirement").value).toBe("  Keep edited spacing  ");
+  });
+
+  test("a rejected exit list refresh still selects the retained initial active task", async () => {
+    let resolveInitial;
+    fetchTasks.mockReturnValueOnce(new Promise((resolve) => { resolveInitial = resolve; }))
+      .mockRejectedValueOnce(new Error("exit refresh failed"));
+    const running = createRun({ id: "retained-initial-active", requirement: "Retained active run", status: "running" });
+    fetchTask.mockResolvedValue({ task: running });
+    render(<CodingRunWorkbench />);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    await act(async () => resolveInitial({ tasks: [running] }));
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出演示" }));
+    await waitFor(() => expect(fetchTask).toHaveBeenCalledWith("retained-initial-active"));
+    expect(await screen.findByRole("heading", { name: "Retained active run" })).toBeTruthy();
+  });
+
+  test("entering demo before the queued patch-artifact fallback runs prevents the fallback request", async () => {
+    const verified = createRun({ id: "artifact-guard-run", status: "verified", patchSummary: { patchHash: "sha256:guard" } });
+    fetchTasks.mockResolvedValue({ tasks: [verified] });
+    fetchTask.mockResolvedValue({ task: verified });
+    let resolvePreview;
+    deliveryPreview.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve; }));
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(deliveryPreview).toHaveBeenCalledWith("artifact-guard-run"));
+    const artifactCallsBefore = fetchArtifactContent.mock.calls.length;
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    await act(async () => resolvePreview({ preview: { status: "ready", patchText: "" } }));
+    await act(async () => Promise.resolve());
+    expect(fetchArtifactContent).toHaveBeenCalledTimes(artifactCallsBefore);
+  });
 });

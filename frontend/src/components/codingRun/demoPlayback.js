@@ -57,8 +57,9 @@ export function projectDemoSnapshot(scenario, cursor) {
         const eventGeneration = item.payload.reviewGeneration ?? receipt.reviewGeneration;
         const patchHash = receipt.patchHash || item.payload.patchHash;
         const currentPatchHash = run.patchSummary?.patchHash;
+        const hasExplicitGeneration = eventGeneration !== undefined && eventGeneration !== null && Number.isFinite(Number(eventGeneration));
         const isCurrentVerification = Boolean(currentPatchHash && patchHash && patchHash === currentPatchHash
-          && (eventGeneration === undefined || Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1)));
+          && hasExplicitGeneration && Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1));
         if (!isCurrentVerification) continue;
         run.latestVerificationReceipt = clone(receipt);
         if (receipt.passed === true) verifiedPatchHash = currentPatchHash;
@@ -75,9 +76,11 @@ export function projectDemoSnapshot(scenario, cursor) {
         const payload = clone(item.payload);
         const currentPatchHash = run.patchSummary?.patchHash;
         const eventGeneration = payload.reviewGeneration;
-        preview = Boolean(currentPatchHash && payload.patchHash && payload.patchHash === currentPatchHash
-          && (eventGeneration === undefined || Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1))
-          && verifiedPatchHash === currentPatchHash) ? payload : null;
+        const hasExplicitGeneration = eventGeneration !== undefined && eventGeneration !== null && Number.isFinite(Number(eventGeneration));
+        const isCurrentPreview = Boolean(currentPatchHash && payload.patchHash && payload.patchHash === currentPatchHash
+          && hasExplicitGeneration && Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1)
+          && verifiedPatchHash === currentPatchHash);
+        if (isCurrentPreview) preview = payload;
       }
     }
     if (step.blockKind === "plan" && !messages.some((message) => message.kind === "plan" && message.stepIndex === index)) {
