@@ -158,13 +158,29 @@ function updateRunFromEvent(run, event) {
     case "verification.completed":
       next = { ...next, latestVerificationReceipt: payload.receipt || payload };
       break;
-    case "run.followup":
+    case "run.followup": {
+      const instruction = payload.instruction || "";
+      const seq = event.seq;
+      const messages = Array.isArray(next.messages) ? next.messages : [];
+      const followUps = Array.isArray(next.followUps) ? next.followUps : [];
+      next = {
+        ...next,
+        followUps: Number.isFinite(Number(seq)) && followUps.some((item) => Number(item.seq) === Number(seq)) ? followUps : [...followUps, { seq, instruction, timestamp: event.timestamp }],
+        messages: Number.isFinite(Number(seq)) && messages.some((item) => Number(item.seq) === Number(seq)) ? messages : [...messages, { role: "user", text: instruction, timestamp: event.timestamp, seq }],
+        reviewGeneration: payload.reviewGeneration ?? (Number(run.reviewGeneration) || 1) + 1,
+        pendingGate: null,
+        error: null,
+        approvals: Object.fromEntries(Object.entries(next.approvals || {}).filter(([key]) => key !== "delivery")),
+        status: "running",
+      };
+      break;
+    }
     case "assistant.message": {
-      const message = payload.message || payload;
-      const normalized = typeof message === "string"
-        ? { role: event.type === "run.followup" ? "user" : "assistant", content: message }
-        : { role: message.role || (event.type === "run.followup" ? "user" : "assistant"), ...message };
-      next = { ...next, messages: [...(Array.isArray(next.messages) ? next.messages : []), normalized] };
+      const text = payload.text || "";
+      const messages = Array.isArray(next.messages) ? next.messages : [];
+      if (typeof text === "string" && text && !(Number.isFinite(Number(event.seq)) && messages.some((item) => Number(item.seq) === Number(event.seq)))) {
+        next = { ...next, messages: [...messages, { role: "assistant", text, timestamp: event.timestamp, seq: event.seq }] };
+      }
       break;
     }
     case "repair.started":
@@ -177,6 +193,9 @@ function updateRunFromEvent(run, event) {
         verificationReceipt: payload.verificationReceipt || payload.receipt || null,
         patchSummary: payload.patchSummary || next.patchSummary,
       };
+      if (typeof payload.summary === "string" && payload.summary && !(Number.isFinite(Number(event.seq)) && (next.messages || []).some((item) => Number(item.seq) === Number(event.seq)))) {
+        next.messages = [...(Array.isArray(next.messages) ? next.messages : []), { role: "assistant", text: payload.summary, timestamp: event.timestamp, seq: event.seq }];
+      }
       break;
     case "run.committed":
       next = { ...next, status: "committed", delivery: payload.delivery || payload };
@@ -281,7 +300,9 @@ function threadToolName(event) {
 function threadEventPath(event) {
   const payload = threadEventDetails(event);
   const args = payload.args || {};
-  return payload.path || payload.filePath || payload.file || args.path || args.filePath || "";
+  if (payload.relativePath || payload.path || payload.filePath || payload.file || args.path || args.filePath) return payload.relativePath || payload.path || payload.filePath || payload.file || args.path || args.filePath;
+  const match = String(payload.summary || "").match(/(?:edit_file|create_file):\s*(.+?)(?:\s*(?:\(|$))/);
+  return match?.[1]?.trim() || "";
 }
 
 function isVerificationAction(event) {
@@ -332,11 +353,13 @@ function groupSummary(type, groupEvents) {
 
 function groupThreadActions(events = []) {
   const groups = [];
+  const canonicalVerificationSteps = new Set(events.filter((event) => event?.type === "verification.completed").map((event) => event.payload?.verificationId || event.payload?.stepId || event.payload?.runId || "canonical"));
   events.forEach((event) => {
     // A completed tool call is the durable transcript record; its started event
     // is intentionally omitted so each action appears only once.
     const type = threadActionType(event);
     if (!type) return;
+    if (event.type === "tool.completed" && ["run_verification", "run_tests"].includes(threadToolName(event)) && canonicalVerificationSteps.has(event.payload?.verificationId || event.payload?.stepId || event.payload?.runId || "canonical")) return;
     const previous = groups[groups.length - 1];
     if (previous?.type === type) previous.events.push(event);
     else groups.push({ type, events: [event] });
@@ -356,7 +379,7 @@ function formatThreadTime(value) {
 
 function threadMessageText(message) {
   if (typeof message === "string") return message;
-  return message?.content || message?.text || message?.message || message?.summary || "";
+  return message?.content || message?.text || message?.instruction || message?.message || message?.summary || "";
 }
 
 function threadMessageRole(message) {
@@ -424,6 +447,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const updateRun = useCallback((incoming) => {
     const next = runFromResponse(incoming);
     if (!next?.id) return;
+    const current = activeRunRef.current;
+    if (current?.id === next.id && Number.isFinite(lastEventSeqRef.current)
+      && Number(next.lastSeq || 0) < lastEventSeqRef.current) return;
     activeRunRef.current = next;
     setActiveRun(next);
     setRuns((current) => {
@@ -442,7 +468,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
     const currentRun = activeRunRef.current;
     if (updateSnapshot && currentRun?.id) {
-      const next = updateRunFromEvent(currentRun, event);
+      const next = updateRunFromEvent({ ...currentRun, lastSeq: Number.isFinite(sequence) ? Math.max(Number(currentRun.lastSeq) || 0, sequence) : currentRun.lastSeq }, event);
       if (next !== currentRun) updateRun(next);
     }
   }, [updateRun]);
@@ -588,12 +614,13 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
   useLayoutEffect(() => {
     const runId = activeRun?.id;
-    if (!runId || !["verified", "awaiting_delivery_approval", "committed"].includes(activeRun.status)) return undefined;
+    if (!runId) return undefined;
+    setDelivery(null);
+    setPatchText("");
+    if (!["verified", "awaiting_delivery_approval", "committed"].includes(activeRun.status)) return undefined;
     let disposed = false;
     const generation = runGenerationRef.current;
     const expectedPatchHash = activeRun?.patchSummary?.patchHash || activeRun?.pendingGate?.patchHash || "";
-    setDelivery(null);
-    setPatchText("");
     const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const loadPatchArtifact = () => Promise.resolve()
       .then(() => fetchArtifactContent(runId, "patch.diff"))
@@ -620,18 +647,21 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         return undefined;
       });
     return () => { disposed = true; };
-  }, [activeRun?.id, activeRun?.status, activeRun?.approvals?.delivery?.patchHash, activeRun?.patchSummary?.patchHash]);
+  }, [activeRun?.id, activeRun?.status, activeRun?.approvals?.delivery?.patchHash, activeRun?.patchSummary?.patchHash, activeRun?.reviewGeneration]);
 
   const changedFiles = delivery?.changedFiles || activeRun?.patchSummary?.changedFiles || [];
   const additions = delivery?.additions ?? activeRun?.patchSummary?.additions ?? 0;
   const deletions = delivery?.deletions ?? activeRun?.patchSummary?.deletions ?? 0;
   const currentPatchHash = activeRun?.patchSummary?.patchHash || delivery?.currentPatchHash || activeRun?.pendingGate?.patchHash || "";
-  const previewMatchesCurrentPatch = Boolean(delivery?.currentPatchHash && (!activeRun?.patchSummary?.patchHash || delivery.currentPatchHash === activeRun.patchSummary.patchHash));
+  const currentReviewGeneration = Number(delivery?.reviewGeneration ?? activeRun?.pendingGate?.reviewGeneration ?? activeRun?.reviewGeneration) || 1;
+  const previewMatchesCurrentPatch = Boolean(delivery?.currentPatchHash && (!activeRun?.patchSummary?.patchHash || delivery.currentPatchHash === activeRun.patchSummary.patchHash)
+    && (!delivery?.reviewGeneration || !activeRun?.reviewGeneration || Number(delivery.reviewGeneration) === Number(activeRun.reviewGeneration)));
   const receipt = activeRun?.latestVerificationReceipt || activeRun?.verificationReceipt || delivery?.verificationReceipt || null;
   const pendingGate = activeRun?.pendingGate?.gate || (
     activeRun?.status === "awaiting_plan_approval" ? "plan" : activeRun?.status === "awaiting_delivery_approval" ? "delivery" : null
   );
-  const deliveryApproved = Boolean(activeRun?.approvals?.delivery?.patchHash && activeRun.approvals.delivery.patchHash === currentPatchHash);
+  const deliveryApproved = Boolean(activeRun?.approvals?.delivery?.patchHash && activeRun.approvals.delivery.patchHash === currentPatchHash
+    && (!activeRun?.approvals?.delivery?.reviewGeneration || !activeRun?.reviewGeneration || Number(activeRun.approvals.delivery.reviewGeneration) === Number(activeRun.reviewGeneration)));
   const checklistReady = Boolean(delivery?.checklist?.ready);
   const threadGroups = useMemo(() => groupThreadActions(events), [events]);
   const assistantMessages = useMemo(() => (Array.isArray(activeRun?.messages) ? activeRun.messages : [])
@@ -642,7 +672,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     const followups = (Array.isArray(activeRun?.followUps) ? activeRun.followUps : [])
       .map((message) => typeof message === "string" ? { role: "user", content: message } : message)
       .filter((message) => threadMessageText(message));
-    const messages = [...fromMessages, ...followups];
+    const messages = [...fromMessages, ...followups].sort((left, right) => {
+      const leftSeq = Number(left.seq), rightSeq = Number(right.seq);
+      return Number.isFinite(leftSeq) && Number.isFinite(rightSeq) ? leftSeq - rightSeq : 0;
+    });
     if (!messages.some((message) => threadMessageText(message).trim() === String(activeRun?.requirement || "").trim())) {
       messages.unshift({ role: "user", content: activeRun?.requirement || "" });
     }
@@ -650,6 +683,22 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }, [activeRun?.messages, activeRun?.followUps, activeRun?.requirement]);
   const assistantSummary = (assistantMessages.length ? threadMessageText(assistantMessages[assistantMessages.length - 1]) : "")
     || activeRun?.summary || activeRun?.result?.summary || activeRun?.delivery?.summary || "";
+  const conversationMessages = useMemo(() => {
+    const source = [
+      ...(Array.isArray(activeRun?.messages) ? activeRun.messages : []),
+      ...(Array.isArray(activeRun?.followUps) ? activeRun.followUps : []).map((message) => typeof message === "string" ? { role: "user", text: message } : { ...message, role: "user", text: message.text || message.instruction || message.content }),
+    ].filter((message) => threadMessageText(message) && threadMessageText(message).trim() !== String(activeRun?.requirement || "").trim());
+    const seen = new Set();
+    return source.filter((message) => {
+      const key = Number.isFinite(Number(message.seq)) ? `seq:${message.seq}` : `${threadMessageRole(message)}:${threadMessageText(message)}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).sort((left, right) => {
+      const leftSeq = Number(left.seq), rightSeq = Number(right.seq);
+      return Number.isFinite(leftSeq) && Number.isFinite(rightSeq) ? leftSeq - rightSeq : 0;
+    });
+  }, [activeRun?.messages, activeRun?.followUps, activeRun?.requirement]);
 
   async function submitRun(event) {
     event.preventDefault();
@@ -701,7 +750,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       const response = await submitRunFollowup(runId, instruction);
       if (!isCurrent()) return;
       const returnedRun = runFromResponse(response);
-      const current = returnedRun?.id === runId ? returnedRun : activeRunRef.current;
+      const streamed = activeRunRef.current;
+      const current = returnedRun?.id === runId && Number(returnedRun.lastSeq || 0) >= lastEventSeqRef.current ? returnedRun : streamed;
       const messages = Array.isArray(current?.messages) ? current.messages : [];
       const alreadyIncluded = messages.some((message) => threadMessageRole(message) === "user" && threadMessageText(message).trim() === instruction);
       const nextRun = {
@@ -710,7 +760,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         status: isActiveStatus(current?.status) ? current.status : "running",
         pendingGate: null,
         delivery: null,
-        approvals: { ...(current?.approvals || {}), delivery: null },
+        approvals: Object.fromEntries(Object.entries(current?.approvals || {}).filter(([key]) => key !== "delivery")),
         messages: alreadyIncluded ? messages : [...messages, { role: "user", content: instruction }],
       };
       updateRun(nextRun);
@@ -737,7 +787,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setLoadError("");
     try {
       const payload = { gate, decision };
-      if (gate === "delivery") payload.expectedPatchHash = delivery?.currentPatchHash;
+      if (gate === "delivery") {
+        payload.expectedPatchHash = delivery?.currentPatchHash;
+        payload.reviewGeneration = currentReviewGeneration;
+      }
       const response = await approveRunGate(runId, payload);
       const nextRun = runFromResponse(response);
       if (isCurrent() && nextRun?.id === runId) updateRun(nextRun);
@@ -774,7 +827,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setActionLoading(true);
     setLoadError("");
     try {
-      const response = await deliveryCommit(runId);
+      const response = await deliveryCommit(runId, { expectedPatchHash: delivery?.currentPatchHash, reviewGeneration: currentReviewGeneration });
       const nextRun = runFromResponse(response);
       if (isCurrent() && nextRun?.id === runId) updateRun(nextRun);
       if (isCurrent() && response?.delivery) setDelivery(response.delivery);
@@ -1032,9 +1085,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       <p className="codex-system-event" key={`approval-request-${event.seq ?? index}`}>{eventLabel(event)}</p>
                     ))}
 
-                    {userMessages.slice(1).map((message, index) => <div className="codex-user-message" key={`followup-${index}`}><p>{threadMessageText(message)}</p></div>)}
-
-                    {assistantSummary && <section className="codex-assistant-summary" aria-label="Agent 摘要"><p>{assistantSummary}</p></section>}
+                    {conversationMessages.map((message, index) => threadMessageRole(message) === "user"
+                      ? <div className="codex-user-message" key={`thread-message-${message.seq ?? index}`}><p>{threadMessageText(message)}</p></div>
+                      : <section className="codex-assistant-summary" aria-label="Agent 摘要" key={`thread-message-${message.seq ?? index}`}><p>{threadMessageText(message)}</p></section>)}
+                    {!conversationMessages.some((message) => threadMessageRole(message) === "assistant") && assistantSummary && <section className="codex-assistant-summary" aria-label="Agent 摘要"><p>{assistantSummary}</p></section>}
 
                     {COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && <section className="codex-delivery-card" aria-label="验证与交付">
                       <div className="codex-delivery-heading">

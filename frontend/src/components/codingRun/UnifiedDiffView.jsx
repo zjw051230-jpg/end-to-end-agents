@@ -1,5 +1,55 @@
 import React, { useEffect, useMemo, useState } from "react";
 
+function decodeGitDiffPath(raw) {
+  const value = String(raw || "");
+  if (!(value.startsWith('"') && value.endsWith('"'))) return value;
+  const source = value.slice(1, -1);
+  const bytes = [];
+  let text = "";
+  const flushText = () => {
+    if (!text) return;
+    bytes.push(...new TextEncoder().encode(text));
+    text = "";
+  };
+  for (let index = 0; index < source.length; index += 1) {
+    if (source[index] !== "\\") { text += source[index]; continue; }
+    const octal = source.slice(index + 1).match(/^[0-7]{1,3}/);
+    if (octal) {
+      flushText();
+      bytes.push(parseInt(octal[0], 8) & 0xff);
+      index += octal[0].length;
+      continue;
+    }
+    const escaped = source[index + 1];
+    const escapes = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", "\\": "\\", '"': '"' };
+    text += escapes[escaped] ?? escaped ?? "";
+    index += 1;
+  }
+  flushText();
+  return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+}
+
+function diffHeaderPaths(line) {
+  const source = line.replace(/^diff --git\s+/, "");
+  const tokens = [];
+  let index = 0;
+  while (index < source.length) {
+    while (/\s/.test(source[index] || "")) index += 1;
+    if (index >= source.length) break;
+    const start = index;
+    if (source[index] === '"') {
+      index += 1;
+      while (index < source.length) {
+        if (source[index] === "\\") index += 2;
+        else if (source[index++] === '"') break;
+      }
+    } else while (index < source.length && !/\s/.test(source[index])) index += 1;
+    tokens.push(source.slice(start, index));
+  }
+  if (tokens.length < 2) return null;
+  return [decodeGitDiffPath(tokens[0]), decodeGitDiffPath(tokens[1])];
+}
+
 function parsePatchSections(patchText) {
   const sections = [];
   let current = null;
@@ -8,9 +58,9 @@ function parsePatchSections(patchText) {
   let newRemaining = 0;
 
   String(patchText || "").split("\n").forEach((line) => {
-    const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    const header = line.startsWith("diff --git ") ? diffHeaderPaths(line) : null;
     if (header) {
-      current = { path: header[2], lines: [] };
+      current = { path: header[1].replace(/^b\//, ""), lines: [] };
       sections.push(current);
       inHunk = false;
       return;
@@ -196,6 +246,7 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
     if (selectedPath && !files.some((file) => file.path === selectedPath)) selectPath("");
   }, [files, selectedPath]);
   const visibleSections = sections.filter((section) => !selectedPath || section.path === selectedPath);
+  const selectedMissingSection = Boolean(selectedPath && sections.length && !visibleSections.length);
   const hasVisibleChanges = sections.length > 0 && sections.some((section) => section.lines.length > 0);
   const totalAdditions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.additions, 0) : Number(additions) || 0;
   const totalDeletions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.deletions, 0) : Number(deletions) || 0;
@@ -266,7 +317,11 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
         </div>
       </div>
 
-      {(
+      {selectedMissingSection ? <div className="diff-empty diff-empty--selected">
+        <p>此文件暂无可显示的差异内容。</p>
+        <button type="button" onClick={() => selectPath("")}>查看全部文件</button>
+        {files.filter((file) => sections.some((section) => section.path === file.path)).map((file) => <button key={file.path} type="button" onClick={() => selectPath(file.path)}>查看 {file.path}</button>)}
+      </div> : (
         <div className="diff-sections">
           {visibleSections.map((section) => (
             <section className="diff-file" key={section.path} aria-label={`文件差异：${section.path}`}>
@@ -310,4 +365,4 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
   );
 }
 
-export { UnifiedDiffView, parsePatchSections, parseSplitRows };
+export { UnifiedDiffView, decodeGitDiffPath, parsePatchSections, parseSplitRows };

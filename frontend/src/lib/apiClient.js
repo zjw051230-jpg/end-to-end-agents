@@ -108,8 +108,10 @@ export function deliveryPreview(taskId) {
   return readData(axios.get(`/api/ai/tasks/${taskId}/delivery/preview`));
 }
 
-export function deliveryCommit(taskId) {
-  return readData(axios.post(`/api/ai/tasks/${taskId}/delivery/commit`));
+export function deliveryCommit(taskId, options) {
+  return readData(options === undefined
+    ? axios.post(`/api/ai/tasks/${taskId}/delivery/commit`)
+    : axios.post(`/api/ai/tasks/${taskId}/delivery/commit`, options));
 }
 
 export function remotePreview(taskId) {

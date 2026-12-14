@@ -17,7 +17,7 @@ import {
   submitTask,
   fetchConfig,
 } from "../../lib/apiClient";
-import { CodingRunWorkbench, groupThreadActions } from "./CodingRunWorkbench";
+import { CodingRunWorkbench, groupThreadActions, updateRunFromEvent } from "./CodingRunWorkbench";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
@@ -154,6 +154,87 @@ describe("CodingRunWorkbench", () => {
     expect(groups[1].events.map((event) => event.payload.path)).toEqual(["src/a.js", "src/b.js"]);
     expect(groups[1].summary).toBe("修改了 2 个文件 (+8 −1)");
     expect(groups[2].summary).toBe("测试通过 (full) · 40/40 · 276 ms");
+  });
+
+  test("F11 groups canonical runtime receipts once and exposes structured edit paths", async () => {
+    const runtimeEvents = [
+      { seq: 4, type: "verification.completed", payload: { receipt: { passed: true, testsPassed: 8, testsExecuted: 8, durationMs: 42, profileId: "frontend" } } },
+      { seq: 5, type: "tool.completed", payload: { tool: "run_verification", passed: false, summary: "verification failed" } },
+      { seq: 6, type: "tool.completed", payload: { tool: "edit_file", relativePath: "src/runtime.js", additions: 2 } },
+    ];
+    const groups = groupThreadActions(runtimeEvents);
+    expect(groups.map((group) => group.type)).toEqual(["verify", "edit"]);
+    expect(groups[0].events).toHaveLength(1);
+    expect(groups[0].summary).toContain("测试通过 (frontend) · 8/8 · 42 ms");
+    expect(groups[1].events[0].payload.relativePath).toBe("src/runtime.js");
+
+    const run = createRun({ id: "runtime-actions", status: "verified", workspace: { workspacePath: "/tmp/runtime-actions" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    fetchRunEvents.mockResolvedValue({ events: runtimeEvents });
+    render(<CodingRunWorkbench />);
+    expect(await screen.findByText("测试通过 (frontend) · 8/8 · 42 ms")).toBeTruthy();
+    fireEvent.click(screen.getByText("修改了 1 个文件 (+2 −0)"));
+    const fileLink = screen.getByRole("button", { name: "src/runtime.js" });
+    expect(fileLink.className).toContain("codex-file-link");
+    fireEvent.click(fileLink);
+    expect(screen.getByRole("complementary", { name: "代码变更审阅" })).toBeTruthy();
+  });
+
+  test("F10 decodes quoted UTF-8 diff paths and offers recovery for a missing section", () => {
+    const patchText = [
+      'diff --git "a/src/\\344\\270\\255\\346\\226\\207.js" "b/src/\\344\\270\\255\\346\\226\\207.js"',
+      "--- a/src/中文.js", "+++ b/src/中文.js", "@@ -1 +1 @@", "-旧", "+新",
+      "diff --git a/src/second.js b/src/second.js", "--- a/src/second.js", "+++ b/src/second.js", "@@ -1 +1 @@", "-a", "+b",
+    ].join("\n");
+    function View() {
+      const [path, setPath] = React.useState("src/中文.js");
+      return <UnifiedDiffView patchText={patchText} changedFiles={["src/中文.js", "src/second.js", "src/metadata-only.js"]} selectedPath={path} onSelectPath={setPath} />;
+    }
+    render(<View />);
+    expect(screen.getByRole("region", { name: "文件差异：src/中文.js" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "下一个" }));
+    expect(screen.getByRole("region", { name: "文件差异：src/second.js" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "上一个" }));
+    expect(screen.getByRole("region", { name: "文件差异：src/中文.js" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "src/metadata-only.js" }));
+    expect(screen.getByText("此文件暂无可显示的差异内容。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "查看全部文件" }));
+    expect(screen.getByRole("region", { name: "文件差异：src/中文.js" })).toBeTruthy();
+  });
+
+  test("F9 appends follow-up and verification messages from live events in sequence order", async () => {
+    const Source = MockEventSource();
+    vi.stubGlobal("EventSource", Source);
+    const run = createRun({ id: "live-followup", status: "verified", reviewGeneration: 1, pendingGate: { gate: "delivery" }, error: { message: "old" }, approvals: { delivery: { patchHash: "old" } }, workspace: { workspacePath: "/tmp/live-followup" } });
+    const followed = updateRunFromEvent(run, { seq: 1, type: "run.followup", timestamp: "2026-01-01T00:00:01Z", payload: { instruction: "修正边界情况" } });
+    expect(followed).toMatchObject({ status: "running", reviewGeneration: 2, pendingGate: null, error: null });
+    expect(followed.approvals.delivery).toBeUndefined();
+    expect(followed.followUps[0]).toMatchObject({ seq: 1, instruction: "修正边界情况" });
+    const verified = updateRunFromEvent(followed, { seq: 2, type: "run.verified", timestamp: "2026-01-01T00:00:02Z", payload: { summary: "第二轮验证通过" } });
+    expect(verified.messages.map((message) => message.seq)).toEqual([1, 2]);
+    expect(verified.messages[1]).toMatchObject({ role: "assistant", text: "第二轮验证通过", seq: 2 });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: { ...run, lastSeq: 0 } });
+    fetchRunEvents.mockResolvedValue({ events: [] });
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(Source.sources.length).toBe(1));
+    act(() => Source.sources[0].emit("run.followup", { seq: 1, type: "run.followup", timestamp: "2026-01-01T00:00:01Z", payload: { instruction: "修正边界情况" } }));
+    expect(await screen.findByText("修正边界情况")).toBeTruthy();
+    act(() => Source.sources[0].emit("run.verified", { seq: 2, type: "run.verified", timestamp: "2026-01-01T00:00:02Z", payload: { summary: "第二轮验证通过" } }));
+    expect(await screen.findByText("第二轮验证通过")).toBeTruthy();
+    expect(screen.getByText("修正边界情况").compareDocumentPosition(screen.getByText("第二轮验证通过")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  test("blocks commit when the delivery preview belongs to an older review generation", async () => {
+    const run = createRun({ id: "stale-review", status: "verified", reviewGeneration: 3, approvals: { delivery: { patchHash: "same-patch", reviewGeneration: 3 } }, patchSummary: { patchHash: "same-patch" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: "same-patch", reviewGeneration: 2, checklist: { ready: true }, canCommit: true } });
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(deliveryPreview).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(true);
+    expect(deliveryCommit).not.toHaveBeenCalled();
   });
 
   test("opens the diff drawer from review controls and edited filenames, with file navigation", async () => {
@@ -382,15 +463,16 @@ describe("CodingRunWorkbench", () => {
         gate: "delivery",
         decision: "approve",
         expectedPatchHash: patchHash,
+        reviewGeneration: 1,
       });
     });
     await waitFor(() => expect(screen.getAllByRole("button", { name: "提交到隔离分支" })[0].disabled).toBe(false));
     fireEvent.click(screen.getAllByRole("button", { name: "提交到隔离分支" })[0]);
 
-    await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("run-delivery"));
+    await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("run-delivery", { expectedPatchHash: patchHash, reviewGeneration: 1 }));
     await waitFor(() => expect(screen.getByLabelText("Delivery actions").textContent).toContain(commitHash));
     expect(screen.getByLabelText("Delivery actions").textContent).toContain("远程推送和 PR 已禁用");
-    expect(deliveryCommit).toHaveBeenCalledWith("run-delivery");
+    expect(deliveryCommit).toHaveBeenCalledWith("run-delivery", { expectedPatchHash: patchHash, reviewGeneration: 1 });
   });
 
   test("cancels an active run from the run header", async () => {
@@ -647,9 +729,9 @@ describe("CodingRunWorkbench", () => {
     render(<CodingRunWorkbench />);
     await waitFor(() => expect(screen.getByRole("button", { name: "批准提交" }).disabled).toBe(false));
     fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
-    await waitFor(() => expect(approveRunGate).toHaveBeenCalledWith("verified-unapproved", { gate: "delivery", decision: "approve", expectedPatchHash: patchHash }));
+    await waitFor(() => expect(approveRunGate).toHaveBeenCalledWith("verified-unapproved", { gate: "delivery", decision: "approve", expectedPatchHash: patchHash, reviewGeneration: 1 }));
     fireEvent.click(await screen.findByRole("button", { name: "提交到隔离分支" }));
-    await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("verified-unapproved"));
+    await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("verified-unapproved", { expectedPatchHash: patchHash, reviewGeneration: 1 }));
   });
 
   test("switches the diff to aligned split columns with parsed old and new line numbers", async () => {

@@ -1263,6 +1263,7 @@ button.mode-button,
 .eval-ablation-table tbody th { font-family: var(--font-mono); }
 .eval-ablation-table td { font-family: var(--font-mono); white-space: nowrap; }
 .eval-task-table td:nth-child(2) { min-width: 135px; }
+.eval-task-table td:nth-child(3) { white-space: nowrap; }
 .eval-result-status { display: inline-flex; padding: 3px 5px; border-radius: 3px; color: var(--muted); background: var(--surface-subtle); font-size: 9px; font-weight: 700; white-space: nowrap; }
 .eval-result-status--pass { color: var(--success); background: var(--success-soft); }
 .eval-result-status--fail { color: var(--failure); background: var(--failure-soft); }
@@ -1721,6 +1722,8 @@ body,
 .run-error-callout h2 { margin: 0 0 5px; color: #991b1b; font-size: 15px; }
 .run-error-callout p { margin: 0; color: #7f1d1d; font-size: 13px; line-height: 1.5; }
 .run-error-callout small { display: block; margin-top: 6px; color: #7c2d2d; font-size: 12px; overflow-wrap: anywhere; }
+.run-error-callout .button,
+.codex-failure-card .button { white-space: nowrap; flex-shrink: 0; }
 .target-presets { display: flex; flex-basis: 100%; flex-wrap: wrap; gap: 7px; align-items: center; }
 .target-preset { padding: 6px 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 999px; font-size: 12px; cursor: pointer; }
 .target-preset:hover, .target-preset.active { color: var(--accent); background: #eff6ff; border-color: #bfdbfe; }
@@ -1916,6 +1919,7 @@ body,
 .eval-ablation-table tbody th,
 .eval-ablation-table td { font-family: var(--font-mono); font-size: 12px; }
 .eval-task-table td:nth-child(2) { min-width: 110px; }
+.eval-task-table td:nth-child(3) { white-space: nowrap; }
 .eval-result-status { display: inline-flex; padding: 3px 6px; border-radius: 99px; font-size: 12px; font-weight: 650; }
 .eval-load-error { padding: 10px 12px; margin: 0; color: var(--warning); background: var(--warning-soft); border-radius: 7px; font-size: 13px; }
 
