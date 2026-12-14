@@ -2,6 +2,7 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { projectDemoSnapshot } from "./demoPlayback";
 import {
   approveRunGate,
   cancelRun,
@@ -1606,9 +1607,38 @@ describe("CodingRunWorkbench", () => {
       returnedComposer = await screen.findByLabelText("Autonomous requirement");
     }
 
+    // While live create is still unresolved after demo exit, neither click nor keyboard can start a duplicate create
+    const liveSubmitButton = screen.getByRole("button", { name: /正在启动/ });
+    expect(liveSubmitButton.disabled).toBe(true);
+    fireEvent.click(liveSubmitButton);
+    fireEvent.keyDown(returnedComposer, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(returnedComposer, { key: "Enter", ctrlKey: true });
+    expect(submitAutonomousRun).toHaveBeenCalledTimes(1);
+
     await act(async () => resolveCreate({ run: created }));
     await waitFor(() => expect(screen.getByRole("button", { name: /选择任务：pending live requirement/ })).toBeTruthy());
     expect(fetchTask).toHaveBeenCalledWith("pending-live-create");
+    expect(submitAutonomousRun).toHaveBeenCalledTimes(1);
+  });
+
+  test("resolving a live create while a preset is armed disarms the preset", async () => {
+    let resolveCreate;
+    const created = createRun({ id: "direct-create-disarm", requirement: "direct live create", status: "failed" });
+    submitAutonomousRun.mockReturnValueOnce(new Promise((resolve) => { resolveCreate = resolve; }));
+    fetchTasks.mockResolvedValue({ tasks: [] });
+    fetchTask.mockResolvedValue({ run: created });
+    render(<CodingRunWorkbench />);
+    const composer = await screen.findByLabelText("Autonomous requirement");
+    fireEvent.change(composer, { target: { value: "direct live create" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    armComposerPreset("演示 1 · 精准修复");
+    expect(screen.getByRole("button", { name: /模拟执行/ })).toBeTruthy();
+    await act(async () => resolveCreate({ run: created }));
+    await screen.findByRole("button", { name: "修改配置并重试" });
+    fireEvent.click(screen.getByRole("button", { name: "修改配置并重试" }));
+    expect(screen.getByLabelText("Autonomous requirement").value).toBe("direct live create");
+    expect(screen.getByRole("button", { name: /开始执行/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /模拟执行/ })).toBeNull();
   });
 
   test("initial live auto-selection disarms an armed preset before retrying a failed run", async () => {
@@ -1663,19 +1693,26 @@ describe("CodingRunWorkbench", () => {
     expect(screen.queryByRole("button", { name: /模拟执行/ })).toBeNull();
   });
 
-  test("demo trace uses cumulative recorded spans, duration, and stage-specific badges", () => {
-    const scenario = DEMO_SCENARIOS[0];
-    const trace = scenario.steps.at(-1).statePatch.trace;
-    const { container } = render(<TraceWaterfallPanel run={{
-      isDemo: true,
-      usage: { turns: 0 },
-      trace,
-    }} />);
+  test("demo trace uses cumulative recorded spans, duration, and stage-specific badges while preserving live latency", () => {
+    const bugfixSnap = projectDemoSnapshot(DEMO_SCENARIOS[0], DEMO_SCENARIOS[0].steps.length - 1);
+    const { container, unmount } = render(<TraceWaterfallPanel run={bugfixSnap.run} />);
     expect(screen.getByText("14,000 ms")).toBeTruthy();
-    expect(container.querySelectorAll(".trace-span-row")).toHaveLength(scenario.steps.length);
-    expect(container.querySelectorAll(".trace-kind-badge--gate").length).toBeGreaterThan(0);
-    expect(container.querySelectorAll(".trace-kind-badge--verification").length).toBeGreaterThan(0);
-    expect(container.querySelectorAll(".trace-kind-badge--delivery").length).toBeGreaterThan(0);
+    expect(container.querySelectorAll(".trace-span-row")).toHaveLength(DEMO_SCENARIOS[0].steps.length);
+    expect(container.querySelectorAll(".trace-kind-badge--gate")).toHaveLength(3); // plan + delivery request + approval grant
+    expect(container.querySelectorAll(".trace-kind-badge--verification")).toHaveLength(1);
+    expect(container.querySelectorAll(".trace-kind-badge--delivery")).toHaveLength(1); // simulated commit
     expect(container.querySelectorAll(".trace-kind-badge--model")).toHaveLength(0);
+    unmount();
+
+    const followupSnap = projectDemoSnapshot(DEMO_SCENARIOS[2], DEMO_SCENARIOS[2].steps.length - 1);
+    const followupView = render(<TraceWaterfallPanel run={followupSnap.run} />);
+    expect(followupView.container.querySelectorAll(".trace-kind-badge--gate")).toHaveLength(3); // plan + gen1 approval + followup gate
+    expect(followupView.container.querySelectorAll(".trace-kind-badge--delivery")).toHaveLength(1); // gen2 preview
+    expect(followupView.container.querySelectorAll(".trace-kind-badge--verification")).toHaveLength(2);
+    followupView.unmount();
+
+    // Live run without usage.latencyMs must stay 0 ms even if trace.totalDurationMs exists
+    render(<TraceWaterfallPanel run={{ usage: { turns: 1 }, trace: { totalDurationMs: 9999 } }} />);
+    expect(screen.getByText("0 ms")).toBeTruthy();
   });
 });

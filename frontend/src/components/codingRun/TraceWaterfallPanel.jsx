@@ -29,7 +29,7 @@ function isVerifyEntry(entry) {
 function spanRecords(run) {
   const models = Array.isArray(run?.spans) ? run.spans : [];
   const recordedSpans = Array.isArray(run?.trace?.spans) ? run.trace.spans : [];
-  const timeline = Array.isArray(run?.timeline) ? run.timeline : [];
+  const timeline = run?.isDemo && recordedSpans.length > 0 ? [] : (Array.isArray(run?.timeline) ? run.timeline : []);
   return [
     ...[...models, ...recordedSpans].map((span, index) => ({
       ...span,
@@ -97,7 +97,7 @@ function TraceWaterfallPanel({ run }) {
         <dl className="trace-metrics-grid">
           <Metric label="KV-Cache 命中率" value={`${numberFormat.format(cacheHitPct)}%`} detail={`${numberFormat.format(cachedTokens)} / ${numberFormat.format(promptTokens)} tokens`} />
           <Metric label="总 Token" value={numberFormat.format(number(usage.totalTokens))} detail={`${numberFormat.format(number(usage.reasoningTokens))} 推理 Token`} />
-          <Metric label="总耗时" value={`${numberFormat.format(number(usage.latencyMs ?? run?.trace?.totalDurationMs))} ms`} detail={`${numberFormat.format(number(run?.repairRounds))} 轮修复`} />
+          <Metric label="总耗时" value={`${numberFormat.format(number(run?.isDemo ? (usage.latencyMs ?? run?.trace?.totalDurationMs) : usage.latencyMs))} ms`} detail={`${numberFormat.format(number(run?.repairRounds))} 轮修复`} />
           <Metric label="探索 / 编码" value={`${numberFormat.format(number(explore.turns))} / ${numberFormat.format(number(coding.turns))} 轮`} detail={`${numberFormat.format(number(explore.totalTokens))} / ${numberFormat.format(number(coding.totalTokens))} tokens · ${numberFormat.format(number(explore.latencyMs))} / ${numberFormat.format(number(coding.latencyMs))} ms`} />
         </dl>
         <p className="trace-compaction-note">上下文压缩 {numberFormat.format(number(usage.compactedObservations))} 次 · 节省 {numberFormat.format(number(usage.compactionSavedChars))} 字符</p>

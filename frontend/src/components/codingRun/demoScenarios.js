@@ -30,8 +30,9 @@ function makeSteps(definitions, elapsedTimeline) {
     const timelineLabel = item.timelineLabel || (item.phase === "verify" ? `验证 ${verifyCount}` : item.phase === "delivery" ? (item.statePatch?.approvals?.delivery ? "审批通过" : "交付预览") : item.phase === "followup" ? "追问审批" : phaseName);
     const delayMs = index < definitions.length - 1 ? (elapsedTimeline[index + 1] - elapsedTimeline[index]) * 1000 : 0;
     const startOffsetMs = index === 0 ? 0 : elapsedTimeline[index - 1] * 1000;
-    const durationMs = index === 0 ? 600 : (elapsedTimeline[index] - elapsedTimeline[index - 1]) * 1000;
-    const kind = item.phase === "plan" || (item.phase === "delivery" && item.requiresGate) ? "gate"
+    const durationMs = index === 0 ? 0 : (elapsedTimeline[index] - elapsedTimeline[index - 1]) * 1000;
+    const isApprovalStep = Boolean(item.requiresGate) || events.some((entry) => entry.type === "approval.requested" || entry.type === "approval.granted");
+    const kind = isApprovalStep ? "gate"
       : item.phase === "verify" ? "verification"
         : item.phase === "delivery" || item.phase === "done" ? "delivery"
           : ["explore", "coding", "repair", "followup"].includes(item.phase) ? "tool" : "model";

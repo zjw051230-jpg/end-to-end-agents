@@ -218,12 +218,37 @@ describe("useDemoPlayback", () => {
     expect(result.current.status).toBe("playing");
     const scenario = DEMO_SCENARIOS.find((item) => item.id === "demo-bugfix");
     for (let index = 1; index < scenario.steps.length; index += 1) {
-      const interval = scenario.steps[index].elapsedSec - scenario.steps[index - 1].elapsedSec;
-      act(() => vi.advanceTimersByTime(interval * 1000));
+      const intervalMs = (scenario.steps[index].elapsedSec - scenario.steps[index - 1].elapsedSec) * 1000;
+      act(() => vi.advanceTimersByTime(intervalMs - 1));
+      expect(result.current.cursor).toBe(index - 1);
+      act(() => vi.advanceTimersByTime(1));
+      expect(result.current.cursor).toBe(index);
     }
     expect(result.current.cursor).toBe(6);
     expect(result.current.status).toBe("completed");
     expect(vi.getTimerCount()).toBe(0);
+
+    // Verify 2x exact interval boundary and that no projected span exceeds its node timestamp
+    act(() => result.current.startScenario("demo-bugfix", { autoplay: true, autoAdvanceGates: true }));
+    act(() => result.current.setSpeed(2));
+    act(() => result.current.play());
+    for (let index = 1; index < scenario.steps.length; index += 1) {
+      const halfMs = ((scenario.steps[index].elapsedSec - scenario.steps[index - 1].elapsedSec) * 1000) / 2;
+      act(() => vi.advanceTimersByTime(halfMs - 1));
+      expect(result.current.cursor).toBe(index - 1);
+      act(() => vi.advanceTimersByTime(1));
+      expect(result.current.cursor).toBe(index);
+    }
+    expect(result.current.status).toBe("completed");
+    for (const demo of DEMO_SCENARIOS) {
+      for (let cursor = 0; cursor < demo.steps.length; cursor += 1) {
+        const snap = projectDemoSnapshot(demo, cursor);
+        const limitMs = demo.steps[cursor].elapsedSec * 1000;
+        for (const span of snap.run.trace.spans) {
+          expect(span.startOffsetMs + span.durationMs).toBeLessThanOrEqual(limitMs);
+        }
+      }
+    }
   });
 
   test("seek clamps to a step and cancels the active playback timer", () => {

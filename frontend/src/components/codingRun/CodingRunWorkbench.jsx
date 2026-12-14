@@ -835,6 +835,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         if (modeRef.current === "demo") {
           if (liveSelectionRevisionRef.current === selectionRevision) pendingCreatedTaskIdRef.current = { id: codingRun.id, revision: selectionRevision, draftRevision };
         } else if (modeRef.current === "live" && latestCreateOperationRef.current === operationId && liveSelectionRevisionRef.current === selectionRevision) {
+          disarmDemoPreset();
           runGenerationRef.current += 1;
           selectedRunIdRef.current = codingRun.id;
           activeRunRef.current = codingRun;
@@ -1068,12 +1069,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     modeRef.current = "demo";
     setMode("demo");
     runGenerationRef.current += 1;
-    submitOperationRef.current = 0;
     followupOperationRef.current = 0;
     actionOperationRef.current = 0;
-    submittingRef.current = false;
     followupSubmittingRef.current = false;
-    setSubmitting(false);
     setFollowupSubmitting(false);
     setActionLoading(false);
     eventSourceRef.current?.close?.();
