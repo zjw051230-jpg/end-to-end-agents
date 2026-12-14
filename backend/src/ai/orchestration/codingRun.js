@@ -61,13 +61,14 @@ function createCodingRunExecutor({
       const workspaceRoot = workspace.workspacePath;
       protectOwnershipMarker(workspaceRoot, workspace.ownershipMarker);
       const profileSet = profiles || resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
-      const budget = createRunBudget({ ...budgets, ...(nowImpl ? { nowImpl } : {}) });
+      const runBudgets = { ...budgets, ...(request.budgets || {}) };
+      const budget = createRunBudget({ ...runBudgets, ...(nowImpl ? { nowImpl } : {}) });
       const execution = buildExecutionPolicy({
         workspace,
         targetKind: target.targetId || target.kind,
         writablePrefixes: request.writablePrefixes,
         verificationProfiles: profileSet,
-        budgets: { ...DEFAULT_RUN_BUDGETS, ...budgets },
+        budgets: { ...DEFAULT_RUN_BUDGETS, ...runBudgets },
       });
       const policy = execution.workspacePolicy;
       if (workspace.ownershipMarker) policy.forbiddenSegments.add(workspace.ownershipMarker);
@@ -120,7 +121,7 @@ function createCodingRunExecutor({
         role: "user",
         content: [
           "Explore this real isolated repository and return an evidence-based AgentPlan as JSON with summary, steps, candidateFiles, verificationStrategy, and risks.",
-          `Do not make changes during exploration. You have at most ${budget.limits.maxExploreTurns} explore turns; stop calling tools and return the JSON plan once you have inspected the key target files (usually 2-3 turns). Skill hints are advisory and may be empty.`,
+          `Do not make changes during exploration. You have at most ${budget.limits.maxExploreTurns} explore turns; stop calling tools and return the JSON plan once you have inspected the key target files (usually 2-3 turns). Keep exploration focused: issue targeted searches and bounded reads (typically 2-4 tool calls per turn) and return your AgentPlan JSON once you have enough evidence. Skill hints are advisory and may be empty.`,
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Compact repository map:\n${repoMap.text}`,
           `Baseline verification:\n${JSON.stringify(baselineReceipt)}`,

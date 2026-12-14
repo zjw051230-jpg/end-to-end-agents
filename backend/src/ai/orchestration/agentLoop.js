@@ -36,10 +36,12 @@ async function runBoundedAgentLoop({
     budget.recordTurn(phase);
     turns += 1;
 
-    const isFinalExploreTurn = phase === "explore"
-      && Number.isFinite(budget.limits?.maxExploreTurns)
-      && budget.limits.maxExploreTurns > 1
-      && allowance.snapshot.exploreTurns + 1 >= budget.limits.maxExploreTurns;
+    const isFinalExploreTurn = phase === "explore" && (
+      (Number.isFinite(budget.limits?.maxExploreTurns)
+        && budget.limits.maxExploreTurns > 1
+        && allowance.snapshot.exploreTurns + 1 >= budget.limits.maxExploreTurns)
+      || Boolean(budget.isExploreToolBudgetReached?.())
+    );
     const compaction = compactObservationHistory(messages, compactionOptions);
     if (compaction.overBudget) {
       return {
@@ -108,11 +110,29 @@ async function runBoundedAgentLoop({
       if (signal?.aborted) return cancelledResult(turns);
       const name = String(call?.function?.name || "");
       const toolCallId = String(call?.id || "");
+      if (phase === "explore" && budget.isExploreToolBudgetReached?.()) {
+        const result = {
+          ok: false,
+          errorCode: "EXPLORE_TOOL_BUDGET_REACHED",
+          message: "Exploration read budget reached. Stop reading and immediately return your final AgentPlan JSON using the evidence already gathered.",
+        };
+        emit("tool.completed", {
+          tool: name || "unknown",
+          toolCallId,
+          summary: resultSummary(result),
+          status: "skipped",
+          errorCode: result.errorCode,
+          phase,
+          durationMs: 0,
+        });
+        messages.push(encodeToolResultMessage({ toolCallId, name, result }));
+        continue;
+      }
       const allowanceForCall = budget.check(phase);
       if (!allowanceForCall.ok) {
         return { status: "failed", errorCode: allowanceForCall.code, reason: allowanceForCall.reason, turns, budget: allowanceForCall.snapshot };
       }
-      budget.recordToolCall();
+      budget.recordToolCall(phase);
       const workspaceVersion = toolRuntime.getWorkspaceVersion?.() ?? 0;
       const parsed = parseArguments(call?.function?.arguments);
       const previousReceiptId = name === "run_verification"

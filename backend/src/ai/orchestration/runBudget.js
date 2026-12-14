@@ -2,30 +2,40 @@ const DEFAULT_RUN_BUDGETS = Object.freeze({
   maxTurns: 20,
   maxExploreTurns: 6,
   maxToolCalls: 40,
+  maxExploreToolCalls: 16,
   maxRepairRounds: 3,
   maxDurationMs: 300000,
 });
 
 function createRunBudget(overrides = {}) {
   const options = { ...DEFAULT_RUN_BUDGETS, ...(overrides || {}) };
+  if (Object.prototype.hasOwnProperty.call(overrides || {}, "maxToolCalls")
+    && !Object.prototype.hasOwnProperty.call(overrides || {}, "maxExploreToolCalls")) {
+    options.maxExploreToolCalls = Math.min(16, Math.floor(options.maxToolCalls * 0.4));
+  }
   for (const key of Object.keys(DEFAULT_RUN_BUDGETS)) {
     if (!Number.isFinite(options[key]) || options[key] < 0) throw new TypeError(`${key} must be a non-negative number`);
   }
   const nowImpl = typeof overrides?.nowImpl === "function" ? overrides.nowImpl : Date.now;
-  const state = { turns: 0, exploreTurns: 0, toolCalls: 0, repairRounds: 0, startedAt: nowImpl(), nowImpl };
+  const state = { turns: 0, exploreTurns: 0, toolCalls: 0, exploreToolCalls: 0, repairRounds: 0, startedAt: nowImpl(), nowImpl };
 
   function recordTurn(phase = "coding") {
     state.turns += 1;
     if (phase === "explore") state.exploreTurns += 1;
     return snapshot();
   }
-  function recordToolCall() { state.toolCalls += 1; return snapshot(); }
+  function recordToolCall(phase = "coding") {
+    state.toolCalls += 1;
+    if (phase === "explore") state.exploreToolCalls += 1;
+    return snapshot();
+  }
   function recordRepairRound() { state.repairRounds += 1; return snapshot(); }
   function snapshot() {
     return {
       turns: state.turns,
       exploreTurns: state.exploreTurns,
       toolCalls: state.toolCalls,
+      exploreToolCalls: state.exploreToolCalls,
       repairRounds: state.repairRounds,
       startedAt: state.startedAt,
       elapsedMs: Math.max(0, nowImpl() - state.startedAt),
@@ -48,7 +58,9 @@ function createRunBudget(overrides = {}) {
     };
   }
 
-  return { recordTurn, recordToolCall, recordRepairRound, check, snapshot, limits: options };
+  function isExploreToolBudgetReached() { return state.exploreToolCalls >= options.maxExploreToolCalls; }
+
+  return { recordTurn, recordToolCall, recordRepairRound, check, snapshot, isExploreToolBudgetReached, limits: options };
 }
 
 module.exports = { DEFAULT_RUN_BUDGETS, createRunBudget };

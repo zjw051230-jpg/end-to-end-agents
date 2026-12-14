@@ -7,6 +7,7 @@ const { resolveVerificationProfiles } = require("../verification/verificationPro
 const { computeWorkspacePatchState } = require("../tools/diffTool");
 const { createScriptedProvider } = require("../model");
 const { createCodingRunExecutor, buildPublicPatchView } = require("./codingRun");
+const { createRunBudget } = require("./runBudget");
 const { previewRunDelivery, commitRunDelivery } = require("../delivery/runDeliveryGate");
 
 const projectRoot = path.resolve(__dirname, "../../../../");
@@ -15,6 +16,22 @@ const caseInsensitiveSearchLine = "if (filters.q) issues = issues.filter((issue)
 const trimmedSearchLine = "if (filters.q) issues = issues.filter((issue) => issue.title.includes(String(filters.q).trim()));";
 const brokenSearchLine = "if (filters.q) issues = issues.filter(() => false);";
 const temporaryRoots = new Set();
+
+describe("run budget explore tool sub-budget", () => {
+  it("tracks Explore calls, derives a safe default, and honors explicit limits", () => {
+    const derived = createRunBudget({ maxToolCalls: 50 });
+    expect(derived.limits.maxExploreToolCalls).toBe(16);
+    derived.recordToolCall("explore");
+    derived.recordToolCall("coding");
+    expect(derived.snapshot()).toMatchObject({ toolCalls: 2, exploreToolCalls: 1 });
+
+    expect(createRunBudget({ maxToolCalls: 0 }).limits.maxExploreToolCalls).toBe(0);
+    expect(createRunBudget({ maxToolCalls: 5 }).limits.maxExploreToolCalls).toBe(2);
+    expect(createRunBudget({ maxToolCalls: 50, maxExploreToolCalls: 23 }).limits.maxExploreToolCalls).toBe(23);
+    expect(() => createRunBudget({ maxExploreToolCalls: -1 })).toThrow(/maxExploreToolCalls/);
+    expect(() => createRunBudget({ maxExploreToolCalls: Infinity })).toThrow(/maxExploreToolCalls/);
+  });
+});
 
 afterEach(() => {
   for (const directory of temporaryRoots) fs.rmSync(directory, { recursive: true, force: true });
@@ -188,6 +205,42 @@ describe("bounded coding-verify-repair executor", () => {
     expect(completed.usage.byPhase.explore.turns).toBeGreaterThanOrEqual(1);
     expect(completed.usage.byPhase.coding.turns).toBeGreaterThanOrEqual(1);
     expect(completed.spans.length).toBeGreaterThan(0);
+  });
+
+  it("caps parallel Explore reads, preserves every tool-call pairing, and hands off to Coding", async () => {
+    const harness = createHarness([
+      multiReadExploreTurn(),
+      planTurn("The focused reads reached the Explore limit.", ["src/services/issueService.js"]),
+      readCodingTurn(),
+      (request) => editTurn(request, originalSearchLine, trimmedSearchLine, "sub-budget-edit"),
+      toolTurn("run_verification", { profileId: "full" }, "sub-budget-verification"),
+      toolTurn("finish", {}, "sub-budget-finish"),
+    ]);
+    const run = harness.controller.startRun({
+      requirement: "Trim surrounding whitespace from Patchboard issue title search queries",
+      budgets: { maxToolCalls: 8, maxExploreToolCalls: 2 },
+      requirePlanApproval: false,
+      requireDeliveryApproval: false,
+    });
+    await harness.controller.waitForIdle(run.id);
+
+    const completed = harness.controller.getRun(run.id);
+    expect(completed.status).toBe("verified");
+    const afterExplore = harness.provider.requests[1];
+    expect(afterExplore.tools).toBeUndefined();
+    expect(afterExplore.messages.filter((message) => message.role === "tool")).toHaveLength(4);
+    for (const id of ["parallel-read-1", "parallel-read-2", "parallel-read-3", "parallel-read-4"]) {
+      expect(afterExplore.messages.filter((message) => message.role === "tool" && message.tool_call_id === id)).toHaveLength(1);
+    }
+    expect(toolResult(afterExplore, "parallel-read-3")).toMatchObject({ ok: false, errorCode: "EXPLORE_TOOL_BUDGET_REACHED" });
+    expect(toolResult(afterExplore, "parallel-read-4")).toMatchObject({ ok: false, errorCode: "EXPLORE_TOOL_BUDGET_REACHED" });
+    const exploreEvents = harness.controller.eventStore.readEvents(run.id)
+      .filter((event) => event.type === "tool.completed" && event.payload.phase === "explore")
+      .map((event) => event.payload);
+    expect(exploreEvents).toHaveLength(4);
+    expect(exploreEvents.filter((entry) => entry.status === "skipped")).toHaveLength(2);
+    const finalBudget = JSON.parse(harness.controller.eventStore.readArtifact(run.id, "verification.json")).budget;
+    expect(finalBudget).toMatchObject({ toolCalls: 6, exploreToolCalls: 2 });
   });
 
   it("omits explored evidence whose workspace file changed before coding", async () => {
@@ -401,6 +454,15 @@ function happyTurns(replacement) {
 
 function exploreSearchTurn() {
   return toolTurn("search_code", { query: "function createIssueService", relativePath: "src/services" }, "explore-search");
+}
+
+function multiReadExploreTurn() {
+  const toolCalls = [1, 2, 3, 4].map((index) => ({
+    id: `parallel-read-${index}`,
+    type: "function",
+    function: { name: "read_file", arguments: JSON.stringify({ relativePath: "src/services/issueService.js" }) },
+  }));
+  return { finishReason: "tool_calls", assistantMessage: { role: "assistant", content: null, tool_calls: toolCalls } };
 }
 
 function searchCodingTurn() {
