@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { ChevronLeftIcon, ChevronRightIcon } from "./StudioIcons";
 
 function decodeGitDiffPath(raw) {
   const value = String(raw || "");
@@ -303,11 +304,11 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
             <button type="button" onClick={() => {
               const index = files.findIndex((file) => file.path === selectedPath);
               selectPath(files[Math.max(0, index <= 0 ? 0 : index - 1)]?.path || files[0].path);
-            }} disabled={Boolean(selectedPath) && files.findIndex((file) => file.path === selectedPath) <= 0}>上一个</button>
+            }} disabled={Boolean(selectedPath) && files.findIndex((file) => file.path === selectedPath) <= 0}><ChevronLeftIcon size={15} />上一个</button>
             <button type="button" onClick={() => {
               const index = files.findIndex((file) => file.path === selectedPath);
               selectPath(files[Math.min(files.length - 1, index < 0 ? 0 : index + 1)]?.path || files[0].path);
-            }} disabled={Boolean(selectedPath) && files.findIndex((file) => file.path === selectedPath) >= files.length - 1}>下一个</button>
+            }} disabled={Boolean(selectedPath) && files.findIndex((file) => file.path === selectedPath) >= files.length - 1}><ChevronRightIcon size={15} />下一个</button>
           </div>}
           <div className="diff-total" aria-label={`${totalAdditions} additions and ${totalDeletions} deletions`}>
             <strong>+{totalAdditions}</strong>

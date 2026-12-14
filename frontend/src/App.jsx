@@ -24,6 +24,7 @@ import {
 import { TASK_MODES, formatWorkflowResult, getTaskMode } from "./lib/taskViewModel";
 import { SoftwareDeliveryPageRenderer } from "./pages/softwareDelivery/SoftwareDeliveryPageRenderer";
 import { getDefaultSoftwareDeliveryPage } from "./productFlow/stepNavigation";
+import { BrandEmblemIcon, EvalIcon, TasksIcon } from "./components/codingRun/StudioIcons";
 
 const defaultRequirement = "文章详情页新增字数统计，展示本文共多少字和预计阅读时间";
 
@@ -277,7 +278,7 @@ function App() {
     <div className="app-frame">
       <header className={`app-topbar${activeWorkspaceView === "autonomous" ? " app-topbar--studio" : ""}`}>
         <div className="app-brand" aria-label="End-to-End Agents">
-          <span className="brand-mark" aria-hidden="true">E</span>
+          <span className="brand-mark"><BrandEmblemIcon size={19} /></span>
           <strong>End-to-End Agents</strong>
         </div>
         {activeWorkspaceView === "autonomous" && (
@@ -291,13 +292,14 @@ function App() {
                 className={studioSection === value ? "studio-section-tab active" : "studio-section-tab"}
                 onClick={() => setStudioSection(value)}
               >
-                {label}
+                {value === "runs" ? <TasksIcon size={16} /> : <EvalIcon size={16} />}{label}
               </button>
             ))}
           </nav>
         )}
         <div className="topbar-right">
           <div className="topbar-context" aria-label="Current target and model">
+            <i className="topbar-live-dot" aria-hidden="true" />
             <span className="topbar-repo" title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config, activeWorkspaceView)}</span>
             <span aria-hidden="true">·</span>
             <span className="topbar-model" title={getModelLabel(config)}>{getModelLabel(config)}</span>

@@ -1027,4 +1027,56 @@ describe("CodingRunWorkbench", () => {
     await waitFor(() => expect(fetchEvalReports).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(selector.value).toBe("latest-c.json"));
   });
+
+  test("voice input streams interim text and appends finalized speech in the opening composer", async () => {
+    class SpeechRecognitionMock {
+      static instances = [];
+      constructor() { SpeechRecognitionMock.instances.push(this); }
+      start() { this.started = true; }
+      stop() { this.stopped = true; this.onend?.(); }
+    }
+    vi.stubGlobal("SpeechRecognition", SpeechRecognitionMock);
+    render(<CodingRunWorkbench />);
+    const input = screen.getByLabelText("Autonomous requirement");
+    fireEvent.change(input, { target: { value: "已有内容" } });
+    fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+    const recognition = SpeechRecognitionMock.instances[0];
+    expect(recognition.started).toBe(true);
+    expect(screen.getByRole("button", { name: "停止语音输入" }).getAttribute("aria-pressed")).toBe("true");
+    act(() => recognition.onresult({ resultIndex: 0, results: [{ 0: { transcript: "实时文字" }, isFinal: false }] }));
+    expect(screen.getByText("正在聆听 · 实时文字")).toBeTruthy();
+    act(() => recognition.onresult({ resultIndex: 0, results: [{ 0: { transcript: "补充说明" }, isFinal: true }] }));
+    expect(input.value).toBe("已有内容 补充说明");
+    fireEvent.click(screen.getByRole("button", { name: "停止语音输入" }));
+    expect(recognition.stopped).toBe(true);
+    expect(screen.getByRole("button", { name: "语音输入" }).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  test("voice input explains when speech recognition is unavailable", () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    render(<CodingRunWorkbench />);
+    fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+    expect(screen.getByRole("status").textContent).toContain("当前浏览器暂不支持语音输入，建议使用 Chrome 或 Edge");
+  });
+
+  test("voice input appends finalized speech to the thread follow-up composer", async () => {
+    class SpeechRecognitionMock {
+      static instances = [];
+      constructor() { SpeechRecognitionMock.instances.push(this); }
+      start() {}
+      stop() { this.onend?.(); }
+    }
+    vi.stubGlobal("SpeechRecognition", SpeechRecognitionMock);
+    const run = createRun({ id: "voice-followup", status: "verified", workspace: { workspacePath: "/tmp/voice-followup" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    render(<CodingRunWorkbench />);
+    const input = await screen.findByLabelText("Follow-up instruction");
+    fireEvent.change(input, { target: { value: "保留现有行为" } });
+    fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+    const recognition = SpeechRecognitionMock.instances[0];
+    act(() => recognition.onresult({ resultIndex: 0, results: [{ 0: { transcript: "增加边界测试" }, isFinal: true }] }));
+    expect(input.value).toBe("保留现有行为 增加边界测试");
+  });
 });

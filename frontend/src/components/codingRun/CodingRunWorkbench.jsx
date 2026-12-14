@@ -15,6 +15,8 @@ import {
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
+import { useVoiceInput, VoiceInputButton } from "./useVoiceInput";
+import { AlertCircleIcon, ArchiveStatsIcon, ArrowRightIcon, ArrowUpIcon, BrandEmblemIcon, CheckCircleIcon, ChevronRightIcon, ClockTraceIcon, CloseIcon, DiffCompareIcon, FileEditIcon, FlagIcon, FolderCodeIcon, ListSortIcon, SearchIcon, SettingsSlidersIcon, StopSquareIcon, UserAvatarIcon } from "./StudioIcons";
 
 const TERMINAL_STATUSES = new Set(["committed", "pr_created", "failed", "stalled", "cancelled", "interrupted"]);
 const CANCELABLE_STATUSES = new Set([
@@ -422,6 +424,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [followupStreamNonce, setFollowupStreamNonce] = useState(0);
   const requirementRef = useRef(null);
   const followupRef = useRef(null);
+  const appendRequirementTranscript = useCallback((text) => setRequirement((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`), []);
+  const appendFollowupTranscript = useCallback((text) => setFollowupInstruction((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`), []);
+  const composerVoice = useVoiceInput({ onTranscript: appendRequirementTranscript });
+  const followupVoice = useVoiceInput({ onTranscript: appendFollowupTranscript });
   const activeSection = activeSectionProp ?? localSection;
   const setActiveSection = onSectionChange ?? setLocalSection;
   const standalone = activeSectionProp === undefined;
@@ -1011,11 +1017,11 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                     </div>
                   </div>
                   <div className="codex-thread-actions">
-                    <button className="codex-quiet-control" type="button" aria-expanded={traceOpen} onClick={() => setTraceOpen((open) => !open)}>耗时与追踪</button>
+                    <button className="codex-quiet-control" type="button" aria-expanded={traceOpen} onClick={() => setTraceOpen((open) => !open)}><ClockTraceIcon size={16} />耗时与追踪</button>
                     <button className="codex-quiet-control" type="button" aria-label={diffDrawerOpen ? "收起变更" : "查看变更"} aria-expanded={diffDrawerOpen} onClick={() => diffDrawerOpen ? closeDiffDrawer() : openDiffForFile()}>
-                      {diffDrawerOpen ? "收起变更" : "查看变更"}{changedFiles.length > 0 && <span className="codex-header-diff-count"><b className="diff-addition-count">+{formatCount(additions)}</b><b className="diff-deletion-count">−{formatCount(deletions)}</b></span>}
+                      <DiffCompareIcon size={16} />{diffDrawerOpen ? "收起变更" : "查看变更"}{changedFiles.length > 0 && <span className="codex-header-diff-count"><b className="diff-addition-count">+{formatCount(additions)}</b><b className="diff-deletion-count">−{formatCount(deletions)}</b></span>}
                     </button>
-                    {CANCELABLE_STATUSES.has(activeRun.status) && <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>停止运行</button>}
+                    {CANCELABLE_STATUSES.has(activeRun.status) && <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}><StopSquareIcon size={16} />停止运行</button>}
                   </div>
                 </header>
 
@@ -1030,10 +1036,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
                 <div className="codex-thread-scroll">
                   <div className="codex-thread-content">
-                    {userMessages[0] && <div className="codex-user-message" key="initial-user"><p>{threadMessageText(userMessages[0])}</p></div>}
+                    {userMessages[0] && <div className="codex-user-turn" key="initial-user"><span className="thread-avatar thread-avatar--user"><UserAvatarIcon size={15} /></span><div className="codex-user-message"><p>{threadMessageText(userMessages[0])}</p></div></div>}
 
                     {activeRun.plan && <section className="codex-plan-card" aria-label="执行计划">
-                      <div className="codex-card-heading"><h2>{activeRun.plan.summary || "实施计划"}</h2></div>
+                      <div className="codex-card-heading"><span className="thread-avatar thread-avatar--agent"><BrandEmblemIcon size={16} /></span><h2>{activeRun.plan.summary || "实施计划"}</h2></div>
                       {planItems(activeRun.plan.steps).length > 0 && <div className="plan-section"><h3>实施步骤</h3><ol className="plan-steps">{planItems(activeRun.plan.steps).map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol></div>}
                       {planItems(activeRun.plan.candidateFiles).length > 0 && <div className="plan-section"><h3>涉及文件</h3><ul className="plan-inline-files">{planItems(activeRun.plan.candidateFiles).map((file) => <li key={file}><button type="button" className="codex-file-link" onClick={() => openDiffForFile(file)}>{file}</button></li>)}</ul></div>}
                       {planItems(activeRun.plan.assumptions).length > 0 && <div className="plan-section"><h3>范围约定</h3><ul>{planItems(activeRun.plan.assumptions).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>}
@@ -1052,7 +1058,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       const groupClass = `codex-action-group${group.type === "edit" ? " codex-action-group--edit" : group.type === "verify" ? " codex-action-group--verify" : ""}`;
                       const filePaths = [...new Set(group.events.map(threadEventPath).filter(Boolean))];
                       return <details className={groupClass} key={`${group.type}-${group.events[0]?.seq ?? groupIndex}`}>
-                        <summary><span>{group.summary}</span>{group.durationMs > 0 && <small>{group.durationMs >= 1000 ? `${(group.durationMs / 1000).toFixed(1)} s` : `${group.durationMs} ms`}</small>}</summary>
+                        <summary><span className="action-summary-label">{group.type === "explore" ? <FolderCodeIcon size={16} /> : group.type === "edit" ? <FileEditIcon size={16} /> : (group.events.some((event) => verificationReceipt(event).passed === false) ? <AlertCircleIcon size={16} /> : <CheckCircleIcon size={16} />)}<span>{group.summary}</span></span>{group.durationMs > 0 && <small>{group.durationMs >= 1000 ? `${(group.durationMs / 1000).toFixed(1)} s` : `${group.durationMs} ms`}</small>}<ChevronRightIcon className="action-chevron" size={16} /></summary>
                         {group.type === "edit" && filePaths.length > 0 && <div className="codex-action-files">{filePaths.map((path) => <button key={path} type="button" className="codex-file-link" onClick={() => openDiffForFile(path)}>{path}</button>)}</div>}
                         {group.type === "verify" ? group.events.map((event, index) => {
                           const result = verificationReceipt(event);
@@ -1086,13 +1092,13 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                     ))}
 
                     {conversationMessages.map((message, index) => threadMessageRole(message) === "user"
-                      ? <div className="codex-user-message" key={`thread-message-${message.seq ?? index}`}><p>{threadMessageText(message)}</p></div>
-                      : <section className="codex-assistant-summary" aria-label="Agent 摘要" key={`thread-message-${message.seq ?? index}`}><p>{threadMessageText(message)}</p></section>)}
-                    {!conversationMessages.some((message) => threadMessageRole(message) === "assistant") && assistantSummary && <section className="codex-assistant-summary" aria-label="Agent 摘要"><p>{assistantSummary}</p></section>}
+                      ? <div className="codex-user-turn" key={`thread-message-${message.seq ?? index}`}><span className="thread-avatar thread-avatar--user"><UserAvatarIcon size={15} /></span><div className="codex-user-message"><p>{threadMessageText(message)}</p></div></div>
+                      : <div className="codex-agent-turn" key={`thread-message-${message.seq ?? index}`}><span className="thread-avatar thread-avatar--agent"><BrandEmblemIcon size={15} /></span><section className="codex-assistant-summary" aria-label="Agent 摘要"><p>{threadMessageText(message)}</p></section></div>)}
+                    {!conversationMessages.some((message) => threadMessageRole(message) === "assistant") && assistantSummary && <div className="codex-agent-turn"><span className="thread-avatar thread-avatar--agent"><BrandEmblemIcon size={15} /></span><section className="codex-assistant-summary" aria-label="Agent 摘要"><p>{assistantSummary}</p></section></div>}
 
                     {COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && <section className="codex-delivery-card" aria-label="验证与交付">
                       <div className="codex-delivery-heading">
-                        <h2>{activeRun.status === "awaiting_delivery_approval" ? "验证通过，等待交付确认" : activeRun.status === "committed" ? "已提交到隔离分支" : "验证通过"}</h2>
+                        <span className="thread-avatar thread-avatar--agent"><BrandEmblemIcon size={16} /></span><h2>{activeRun.status === "awaiting_delivery_approval" ? "验证通过，等待交付确认" : activeRun.status === "committed" ? "已提交到隔离分支" : "验证通过"}</h2>
                         {receipt && <span className={receipt.passed ? "receipt-result passed" : "receipt-result failed"}>{receipt.passed ? "通过" : "失败"}</span>}
                       </div>
                       {receipt && <p className="codex-verification-summary">{receipt.profileId ? `${receipt.profileId} · ` : ""}{formatCount(receipt.testsPassed)} / {formatCount(receipt.testsExecuted)} 项通过{Number(receipt.durationMs) > 0 ? ` · ${formatCount(receipt.durationMs)} ms` : ""}</p>}
@@ -1153,14 +1159,15 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       if (!followupSubmittingRef.current) event.currentTarget.form?.requestSubmit();
                     }
                   }} />
-                  <button className="button button-primary" type="submit" disabled={followupSubmitting || !followupInstruction.trim()}>{followupSubmitting ? "正在继续…" : "继续执行"}</button>
+                  <div className="followup-composer-tools"><VoiceInputButton voice={followupVoice} /><kbd>⌘↵</kbd><button className="button button-primary" type="submit" disabled={followupSubmitting || !followupInstruction.trim()}>{followupSubmitting ? "正在继续…" : "继续执行"}<ArrowUpIcon size={16} /></button></div>
+                  {followupVoice.error && <div className="voice-error" role="status"><span>{followupVoice.error}</span><button type="button" aria-label="关闭语音提示" onClick={followupVoice.clearError}>×</button></div>}
                 </form>}
               </section>
 
               {diffDrawerOpen && <aside className="codex-diff-drawer" aria-label="代码变更审阅">
                 <header className="codex-diff-drawer-header">
                   <div><h2>代码变更</h2><span className="codex-header-diff-count"><b className="diff-addition-count">+{formatCount(additions)}</b><b className="diff-deletion-count">−{formatCount(deletions)}</b></span></div>
-                  <button type="button" className="codex-drawer-close" aria-label="关闭代码变更抽屉" onClick={closeDiffDrawer}>×</button>
+                  <button type="button" className="codex-drawer-close" aria-label="关闭代码变更抽屉" onClick={closeDiffDrawer}><CloseIcon size={17} /></button>
                 </header>
                 <div className="codex-diff-drawer-body">
                   <UnifiedDiffView patchText={patchText} changedFiles={changedFiles} additions={additions} deletions={deletions} selectedPath={diffSelectedPath} onSelectPath={setDiffSelectedPath} />
@@ -1205,15 +1212,16 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                     </div>
                   )}
                   <div className="composer-footer">
-                    <button className="settings-toggle" type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}>运行设置 {settingsOpen ? "⌃" : "⌄"}</button>
-                    <button className="button button-primary run-start-button" type="submit" disabled={submitting || !requirement.trim()}>{submitting ? "正在启动…" : "开始执行"}</button>
+                    <button className="settings-toggle" type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}><SettingsSlidersIcon size={16} />运行设置 <span className="target-chip" aria-hidden="true">{selectedTargetMode === "custom" ? (targetPath.split(/[\\/]/).filter(Boolean).pop() || "自定义") : "Patchboard"}</span><span aria-hidden="true">{settingsOpen ? "⌃" : "⌄"}</span></button>
+                    <div className="composer-submit-tools"><VoiceInputButton voice={composerVoice} /><kbd>⌘↵</kbd><button className="button button-primary run-start-button" type="submit" disabled={submitting || !requirement.trim()}>{submitting ? "正在启动…" : "开始执行"}<ArrowUpIcon size={16} /></button></div>
                   </div>
+                  {composerVoice.error && <div className="voice-error" role="status"><span>{composerVoice.error}</span><button type="button" aria-label="关闭语音提示" onClick={composerVoice.clearError}>×</button></div>}
                 </form>
                 {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
                 <div className="starter-examples" aria-label="任务示例">
                   {starterExamples.map((example) => (
                     <button key={example.title} type="button" aria-label={example.title} className={selectedStarter === example.title ? "selected" : ""} onClick={() => { setRequirement(example.requirement); setSelectedStarter(example.title); requirementRef.current?.focus(); }}>
-                      <strong>{example.title}</strong><span>{example.requirement}</span>
+                      <span className="starter-icon">{[<SearchIcon key="search" />, <FlagIcon key="flag" />, <ListSortIcon key="sort" />, <ArchiveStatsIcon key="archive" />][starterExamples.indexOf(example)]}</span><span className="starter-copy"><strong>{example.title}</strong><span>{example.requirement}</span></span><ArrowRightIcon className="starter-arrow" size={16} />
                     </button>
                   ))}
                 </div>
