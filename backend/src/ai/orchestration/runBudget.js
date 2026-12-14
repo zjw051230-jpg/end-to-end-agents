@@ -9,8 +9,7 @@ const DEFAULT_RUN_BUDGETS = Object.freeze({
 
 function createRunBudget(overrides = {}) {
   const options = { ...DEFAULT_RUN_BUDGETS, ...(overrides || {}) };
-  if (Object.prototype.hasOwnProperty.call(overrides || {}, "maxToolCalls")
-    && !Object.prototype.hasOwnProperty.call(overrides || {}, "maxExploreToolCalls")) {
+  if (!Object.prototype.hasOwnProperty.call(overrides || {}, "maxExploreToolCalls")) {
     options.maxExploreToolCalls = Math.min(16, Math.floor(options.maxToolCalls * 0.4));
   }
   for (const key of Object.keys(DEFAULT_RUN_BUDGETS)) {
@@ -58,9 +57,18 @@ function createRunBudget(overrides = {}) {
     };
   }
 
+  function checkToolCall() {
+    const current = snapshot();
+    let reason = null;
+    if (current.elapsedMs >= options.maxDurationMs) reason = `Run duration exceeded ${options.maxDurationMs} ms`;
+    else if (current.toolCalls >= options.maxToolCalls) reason = `Tool call budget exceeded (${options.maxToolCalls})`;
+    else if (current.repairRounds > options.maxRepairRounds) reason = `Repair round budget exceeded (${options.maxRepairRounds})`;
+    return { ok: reason === null, exhausted: reason !== null, code: reason ? "BUDGET_EXHAUSTED" : null, reason, snapshot: current };
+  }
+
   function isExploreToolBudgetReached() { return state.exploreToolCalls >= options.maxExploreToolCalls; }
 
-  return { recordTurn, recordToolCall, recordRepairRound, check, snapshot, isExploreToolBudgetReached, limits: options };
+  return { recordTurn, recordToolCall, recordRepairRound, check, checkToolCall, snapshot, isExploreToolBudgetReached, limits: options };
 }
 
 module.exports = { DEFAULT_RUN_BUDGETS, createRunBudget };

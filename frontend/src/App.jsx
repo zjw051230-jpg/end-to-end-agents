@@ -42,9 +42,9 @@ function createEmptyRemoteApproval() {
   };
 }
 
-function getTargetLabel(config) {
-  if (config?.targetRepoExplicit === false) return "Patchboard";
+function getTargetLabel(config, workspaceView = "autonomous") {
   const target = config?.targetRepoPath || config?.repoPath;
+  if (workspaceView === "autonomous" && config?.targetRepoExplicit !== true) return "Patchboard";
   if (!target) return "Target not configured";
   return String(target).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Target repository";
 }
@@ -91,7 +91,7 @@ function App() {
         taskMode,
         applyChanges,
         runTests,
-        ...(taskMode === TASK_MODES.SOFTWARE_DELIVERY && config?.agentMode === "autonomous" ? { executionMode: "legacy" } : {}),
+        ...(taskMode === TASK_MODES.SOFTWARE_DELIVERY ? { executionMode: "legacy" } : {}),
       });
       setTask(data.task);
       setWorkflowMessage("");
@@ -297,9 +297,9 @@ function App() {
         )}
         <div className="topbar-right">
           <div className="topbar-context" aria-label="Current target and model">
-            <span title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config)}</span>
+            <span className="topbar-repo" title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config, activeWorkspaceView)}</span>
             <span aria-hidden="true">·</span>
-            <span>{getModelLabel(config)}</span>
+            <span className="topbar-model">{getModelLabel(config)}</span>
           </div>
           <button
             type="button"
@@ -313,7 +313,7 @@ function App() {
       </header>
 
       {activeWorkspaceView === "autonomous" ? (
-        <CodingRunWorkbench config={config} activeSection={studioSection} onSectionChange={setStudioSection} />
+        <CodingRunWorkbench config={config} defaultTargetLabel={getTargetLabel(config, "autonomous")} activeSection={studioSection} onSectionChange={setStudioSection} />
       ) : (
         <main className="mission-shell">
           <section className="mission-hero">

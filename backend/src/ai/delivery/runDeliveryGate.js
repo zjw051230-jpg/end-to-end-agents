@@ -30,9 +30,24 @@ function readableFiles(workspaceRoot, files, policy) {
 function lineCounts(patchText) {
   let additions = 0;
   let deletions = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  let inHunk = false;
   for (const line of patchText.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+    const hunk = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (hunk) {
+      oldRemaining = Number(hunk[2] ?? 1);
+      newRemaining = Number(hunk[4] ?? 1);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (oldRemaining === 0 && newRemaining === 0) { inHunk = false; continue; }
+    if (line.startsWith("+") && newRemaining > 0) { additions += 1; newRemaining -= 1; }
+    else if (line.startsWith("-") && oldRemaining > 0) { deletions += 1; oldRemaining -= 1; }
+    else if (line.startsWith(" ")) { oldRemaining = Math.max(0, oldRemaining - 1); newRemaining = Math.max(0, newRemaining - 1); }
+    else if (line.startsWith("\\")) continue;
+    if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
   }
   return { additions, deletions };
 }

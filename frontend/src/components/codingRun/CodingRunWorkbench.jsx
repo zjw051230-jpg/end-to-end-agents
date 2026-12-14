@@ -246,7 +246,7 @@ function planItems(value) {
   });
 }
 
-function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectionChange }) {
+function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeSection: activeSectionProp, onSectionChange }) {
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
@@ -272,6 +272,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
   const seenEventSeqRef = useRef(new Set());
   const lastEventSeqRef = useRef(0);
   const runGenerationRef = useRef(0);
+  const submittingRef = useRef(false);
 
   const updateRun = useCallback((incoming) => {
     const next = runFromResponse(incoming);
@@ -440,6 +441,8 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
     if (!runId || !["verified", "awaiting_delivery_approval", "committed"].includes(activeRun.status)) return undefined;
     let disposed = false;
     const generation = runGenerationRef.current;
+    const expectedPatchHash = activeRun?.patchSummary?.patchHash || activeRun?.pendingGate?.patchHash || "";
+    setDelivery((current) => current && expectedPatchHash && current.currentPatchHash !== expectedPatchHash ? null : current);
     const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const loadPatchArtifact = () => Promise.resolve()
       .then(() => fetchArtifactContent(runId, "patch.diff"))
@@ -466,12 +469,12 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
         return undefined;
       });
     return () => { disposed = true; };
-  }, [activeRun?.id, activeRun?.status]);
+  }, [activeRun?.id, activeRun?.status, activeRun?.approvals?.delivery?.patchHash, activeRun?.patchSummary?.patchHash]);
 
   const changedFiles = delivery?.changedFiles || activeRun?.patchSummary?.changedFiles || [];
   const additions = delivery?.additions ?? activeRun?.patchSummary?.additions ?? 0;
   const deletions = delivery?.deletions ?? activeRun?.patchSummary?.deletions ?? 0;
-  const currentPatchHash = delivery?.currentPatchHash || activeRun?.patchSummary?.patchHash || activeRun?.pendingGate?.patchHash || "";
+  const currentPatchHash = activeRun?.patchSummary?.patchHash || delivery?.currentPatchHash || activeRun?.pendingGate?.patchHash || "";
   const receipt = activeRun?.latestVerificationReceipt || activeRun?.verificationReceipt || delivery?.verificationReceipt || null;
   const pendingGate = activeRun?.pendingGate?.gate || (
     activeRun?.status === "awaiting_plan_approval" ? "plan" : activeRun?.status === "awaiting_delivery_approval" ? "delivery" : null
@@ -485,7 +488,8 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
 
   async function submitRun(event) {
     event.preventDefault();
-    if (!requirement.trim()) return;
+    if (submittingRef.current || submitting || !requirement.trim()) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setLoadError("");
     setDelivery(null);
@@ -511,6 +515,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
     } catch (requestError) {
       setLoadError(requestError.response?.data?.error || requestError.message || "Unable to start the run");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -573,6 +578,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
   }
 
   function selectRun(run) {
+    if (activeRunRef.current?.id === run.id && activeRun) return;
     runGenerationRef.current += 1;
     setActionLoading(false);
     activeRunRef.current = run;
@@ -621,8 +627,8 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
   const targetName = workspace.targetId || activeRun?.targetId || activeRun?.targetPath || config?.targetRepoPath || "Patchboard";
   const targetDisplayName = String(targetName).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Patchboard";
   const commitReady = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status)
-    && (deliveryApproved || activeRun?.requireDeliveryApproval === false) && checklistReady && Boolean(delivery?.canCommit);
-  const deliveryApprovalRequired = activeRun?.requireDeliveryApproval !== false && !deliveryApproved;
+    && deliveryApproved && checklistReady && Boolean(delivery?.canCommit);
+  const deliveryApprovalRequired = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && !deliveryApproved;
 
   return (
     <main className="coding-workbench">
@@ -813,6 +819,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
                     onKeyDown={(event) => {
                       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                         event.preventDefault();
+                        if (submitting || submittingRef.current) return;
                         event.currentTarget.form?.requestSubmit();
                       }
                     }}
@@ -821,7 +828,7 @@ function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectio
                   />
                   {settingsOpen && (
                     <div className="composer-settings" aria-label="运行设置">
-                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder="内置 Patchboard（默认）" /></label>
+                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder={`默认：${defaultTargetLabel === "Patchboard" ? "内置 Patchboard" : defaultTargetLabel}`} /></label>
                       <label className="check-option"><input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />执行前确认计划</label>
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
                     </div>

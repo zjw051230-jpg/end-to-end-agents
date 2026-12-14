@@ -187,6 +187,8 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
     });
   }, [sections, changedFiles, additions, deletions]);
   const visibleSections = sections.filter((section) => !selectedPath || section.path === selectedPath);
+  const totalAdditions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.additions, 0) : Number(additions) || 0;
+  const totalDeletions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.deletions, 0) : Number(deletions) || 0;
 
   return (
     <section className="diff-view" aria-label="代码差异">
@@ -235,10 +237,10 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
               </button>
             ))}
           </div>
-          <div className="diff-total" aria-label={`${additions} additions and ${deletions} deletions`}>
-            <strong>+{Number(additions) || 0}</strong>
+          <div className="diff-total" aria-label={`${totalAdditions} additions and ${totalDeletions} deletions`}>
+            <strong>+{totalAdditions}</strong>
             <span>/</span>
-            <strong>−{Number(deletions) || 0}</strong>
+            <strong>−{totalDeletions}</strong>
           </div>
         </div>
       </div>

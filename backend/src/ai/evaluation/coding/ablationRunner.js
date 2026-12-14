@@ -6,7 +6,7 @@ const { createToolRuntime, TOOL_SCHEMAS } = require("../../tools/toolRegistry");
 const { listFiles, searchCode, readFile } = require("../../tools/fileTools");
 const { buildCompactRepoMap } = require("../../context/repoMap");
 const { tokenize } = require("../../context/retriever");
-const { createRunBudget, DEFAULT_RUN_BUDGETS } = require("../../orchestration/runBudget");
+const { createRunBudget } = require("../../orchestration/runBudget");
 const { runVerificationAsync } = require("../../verification/verifier");
 const { resolveVerificationProfiles } = require("../../verification");
 const { createModelClient, createScriptedProvider, encodeToolResultMessage } = require("../../model");
@@ -18,7 +18,11 @@ const { runOneTask, defaultT01Turns } = require("./codingEvalRunner");
 const ABLATION_ARMS = Object.freeze(["single-shot", "search-edit", "full-repair"]);
 const SEARCH_EDIT_TOOLS = Object.freeze(["list_files", "search_code", "read_file", "edit_file", "create_file", "git_diff", "finish"]);
 const SINGLE_SHOT_TOOLS = Object.freeze(["edit_file", "create_file"]);
-const DEFAULT_ABLATION_BUDGETS = Object.freeze({ ...DEFAULT_RUN_BUDGETS, maxTurns: 24, maxExploreTurns: 6, maxToolCalls: 50, maxRepairRounds: 3, maxDurationMs: 240000 });
+const DEFAULT_ABLATION_BUDGETS = Object.freeze({ maxTurns: 24, maxExploreTurns: 6, maxToolCalls: 50, maxRepairRounds: 3, maxDurationMs: 240000 });
+
+function resolveAblationBudgets(taskBudgets = {}, suiteBudgets = {}) {
+  return { ...DEFAULT_ABLATION_BUDGETS, ...(taskBudgets || {}), ...(suiteBudgets || {}) };
+}
 
 async function runAblationSuite({
   projectRoot,
@@ -59,7 +63,7 @@ async function runAblationSuite({
   const sharedModelName = resolveSharedModelName(suiteModelClient, runtimeConfig, mode)
     || resolveScriptedModelName(scriptedProvidersByArmAndTask)
     || (mode === "scripted" ? "scripted-mock" : "configured-live-model");
-  const effectiveBudgets = { ...DEFAULT_ABLATION_BUDGETS, ...(budgets || {}) };
+  const effectiveBudgets = resolveAblationBudgets({}, budgets);
   const resultsByArm = Object.fromEntries(arms.map((arm) => [arm, []]));
 
   try {
@@ -82,7 +86,7 @@ async function runAblationSuite({
               mode,
               modelClient: trialModelClient,
               scriptedProvider: provider,
-              budgets: { ...effectiveBudgets, ...(task.budgets || {}), ...(budgets || {}) },
+              budgets: resolveAblationBudgets(task.budgets, { ...effectiveBudgets, ...(budgets || {}) }),
               keepWorkspaces: keepWorkspaces === true,
               evaluationRoot: path.join(evaluationRoot, "runs"),
               secrets,
@@ -111,7 +115,7 @@ async function runAblationSuite({
               modelClient: trialModelClient,
               scriptedProvider,
               mode,
-              budgets: { ...effectiveBudgets, ...(task.budgets || {}), ...(budgets || {}) },
+              budgets: resolveAblationBudgets(task.budgets, { ...effectiveBudgets, ...(budgets || {}) }),
               runTag,
               keepWorkspaces: keepWorkspaces === true,
               secrets,
@@ -714,4 +718,4 @@ function redact(value, secrets) {
 
 const STOP_WORDS = new Set(["the", "and", "with", "from", "that", "this", "into", "when", "where", "must", "should", "support", "issue", "issues", "patchboard", "existing", "while", "update", "add"]);
 
-module.exports = { ABLATION_ARMS, runAblationSuite, isVerificationReceiptValid };
+module.exports = { ABLATION_ARMS, runAblationSuite, isVerificationReceiptValid, resolveAblationBudgets };

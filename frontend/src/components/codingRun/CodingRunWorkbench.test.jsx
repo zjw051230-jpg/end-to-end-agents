@@ -13,12 +13,14 @@ import {
   fetchTask,
   fetchTasks,
   submitAutonomousRun,
+  submitTask,
+  fetchConfig,
 } from "../../lib/apiClient";
 import { CodingRunWorkbench } from "./CodingRunWorkbench";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
-import { getTargetLabel } from "../../App";
+import { App, getTargetLabel } from "../../App";
 
 vi.mock("../../lib/apiClient", () => ({
   approveRunGate: vi.fn(),
@@ -27,12 +29,14 @@ vi.mock("../../lib/apiClient", () => ({
   deliveryPreview: vi.fn(),
   fetchEvalReports: vi.fn(),
   fetchEvalTasks: vi.fn(),
+  fetchConfig: vi.fn(),
   fetchArtifactContent: vi.fn(),
   fetchRunEvents: vi.fn(),
   fetchTask: vi.fn(),
   fetchTasks: vi.fn(),
   getRunEventsUrl: vi.fn((runId) => `/api/ai/tasks/${runId}/events`),
   submitAutonomousRun: vi.fn(),
+  submitTask: vi.fn(),
 }));
 
 function createRun(overrides = {}) {
@@ -81,6 +85,7 @@ describe("CodingRunWorkbench", () => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
     fetchTasks.mockResolvedValue({ tasks: [] });
+    fetchConfig.mockRejectedValue(new Error("config unavailable"));
     fetchRunEvents.mockResolvedValue({ events: [] });
     fetchTask.mockResolvedValue({ task: createRun() });
     deliveryPreview.mockResolvedValue({ delivery: null });
@@ -89,6 +94,7 @@ describe("CodingRunWorkbench", () => {
     approveRunGate.mockResolvedValue({ run: createRun({ status: "running", pendingGate: null }) });
     cancelRun.mockResolvedValue({ run: createRun({ status: "cancelled" }) });
     deliveryCommit.mockResolvedValue({ task: createRun({ status: "committed" }), delivery: { status: "committed" } });
+    submitTask.mockResolvedValue({ task: { id: "legacy-task" } });
   });
 
   test("opens the Focus Composer with four starter cards and expandable run settings", async () => {
@@ -123,8 +129,11 @@ describe("CodingRunWorkbench", () => {
   });
 
   test("uses Patchboard for an implicit target repository label", () => {
-    expect(getTargetLabel({ targetRepoExplicit: false, targetRepoPath: "/workspace/conduit-realworld-example-app" })).toBe("Patchboard");
-    expect(getTargetLabel({ targetRepoPath: "/workspace/demo" })).toBe("demo");
+    expect(getTargetLabel({ targetRepoExplicit: false, targetRepoPath: "/workspace/conduit-realworld-example-app" }, "autonomous")).toBe("Patchboard");
+    expect(getTargetLabel({ targetRepoPath: "/workspace/demo" }, "autonomous")).toBe("Patchboard");
+    expect(getTargetLabel({ targetRepoExplicit: true, targetRepoPath: "/workspace/demo" }, "autonomous")).toBe("demo");
+    expect(getTargetLabel({ targetRepoExplicit: false, targetRepoPath: "/workspace/demo" }, "legacy")).toBe("demo");
+    expect(getTargetLabel({}, "legacy")).toBe("Target not configured");
   });
 
   test("returns to the Focus Composer with + 新建任务 from an active run", async () => {
@@ -330,10 +339,94 @@ describe("CodingRunWorkbench", () => {
     expect(screen.queryByLabelText("目标仓库")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /运行设置/ }));
     expect(screen.getByLabelText("目标仓库").value).toBe("");
-    expect(screen.getByLabelText("目标仓库").placeholder).toBe("内置 Patchboard（默认）");
+    expect(screen.getByLabelText("目标仓库").placeholder).toBe("默认：内置 Patchboard");
     fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "Use built in target" } });
     fireEvent.click(screen.getByRole("button", { name: "开始执行" }));
     await waitFor(() => expect(submitAutonomousRun).toHaveBeenCalledWith({ requirement: "Use built in target", requirePlanApproval: true, requireDeliveryApproval: true }));
+  });
+
+  test("uses the effective configured target in the autonomous composer placeholder", async () => {
+    render(<CodingRunWorkbench config={{ targetRepoExplicit: true, targetRepoPath: "/workspace/conduit-realworld-example-app" }} defaultTargetLabel="conduit-realworld-example-app" />);
+    fireEvent.click(screen.getByRole("button", { name: /运行设置/ }));
+    expect(screen.getByLabelText("目标仓库").placeholder).toBe("默认：conduit-realworld-example-app");
+  });
+
+  test.each(["pending", "failed"])("F5 forces Legacy execution mode when config is %s", async (configState) => {
+    if (configState === "pending") fetchConfig.mockReturnValue(new Promise(() => {}));
+    else fetchConfig.mockRejectedValue(new Error("config request failed"));
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "启动 AI 编排链路" }));
+    await waitFor(() => expect(submitTask).toHaveBeenCalledWith(expect.objectContaining({ taskMode: "software_delivery", executionMode: "legacy" })));
+  });
+
+  test("App task/eval navigation preserves the active run and loads evaluation APIs", async () => {
+    fetchConfig.mockResolvedValue({ agentMode: "autonomous" });
+    const run = createRun({ id: "nav-preserved", status: "running" });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Add a compact delivery summary" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    await waitFor(() => expect(fetchEvalTasks).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
+    expect(screen.getByRole("heading", { name: "Add a compact delivery summary" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "任务" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  test("F1 keeps approval mandatory and refreshes the preview before allowing commit", async () => {
+    const Source = MockEventSource();
+    vi.stubGlobal("EventSource", Source);
+    const patchHash = "f1-current-patch";
+    const run = createRun({ id: "f1-verified", status: "verified", requireDeliveryApproval: false, patchSummary: { patchHash } });
+    const approvedRun = createRun({ ...run, approvals: { delivery: { patchHash } } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    deliveryPreview
+      .mockResolvedValueOnce({ delivery: { currentPatchHash: patchHash, checklist: { ready: false }, canCommit: false } })
+      .mockResolvedValueOnce({ delivery: { currentPatchHash: patchHash, checklist: { ready: true }, canCommit: true } })
+      .mockResolvedValue({ delivery: { currentPatchHash: "f1-next-patch", checklist: { ready: false }, canCommit: false } });
+    approveRunGate.mockResolvedValue({ run: approvedRun });
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(Source.sources).toHaveLength(1));
+    fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "提交到隔离分支" })).toBeNull());
+    await waitFor(() => expect(deliveryPreview.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(false));
+
+    act(() => Source.sources[0].emit("patch.updated", { seq: 1, type: "patch.updated", payload: { patchHash: "f1-next-patch" } }));
+    await waitFor(() => expect(deliveryPreview.mock.calls.length).toBeGreaterThanOrEqual(3));
+    expect(screen.getByRole("button", { name: "批准提交" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(true);
+  });
+
+  test("F4 ignores repeated Ctrl or Meta Enter while a submit is pending", async () => {
+    let resolveSubmit;
+    submitAutonomousRun.mockImplementation(() => new Promise((resolve) => { resolveSubmit = resolve; }));
+    render(<CodingRunWorkbench />);
+    const input = screen.getByLabelText("Autonomous requirement");
+    fireEvent.change(input, { target: { value: "Start one run" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(submitAutonomousRun).toHaveBeenCalledTimes(1);
+    await act(async () => resolveSubmit({ run: createRun({ id: "one-run", status: "running" }) }));
+  });
+
+  test("F3 keeps the active SSE stream and preview when its selected history item is clicked", async () => {
+    const Source = MockEventSource();
+    vi.stubGlobal("EventSource", Source);
+    const run = createRun({ id: "same-run", status: "verified", patchSummary: { patchHash: "same-hash" } });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: "same-hash", patchText: "diff --git a/x b/x\n", checklist: { ready: false }, canCommit: false } });
+    render(<CodingRunWorkbench />);
+    const selected = await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ });
+    await waitFor(() => expect(Source.sources).toHaveLength(1));
+    fireEvent.click(selected);
+    expect(Source.sources[0].closed).toBe(false);
+    expect(screen.getByRole("button", { name: "批准提交" })).toBeTruthy();
+    act(() => Source.sources[0].emit("approval.requested", { seq: 1, type: "approval.requested", payload: { gate: "delivery", patchHash: "same-hash" } }));
+    expect(screen.getByRole("status", { name: "提交待确认" })).toBeTruthy();
+    expect(Source.sources[0].closed).toBe(false);
   });
 
   test("closes the live stream on approval rejection", async () => {
@@ -590,6 +683,14 @@ describe("CodingRunWorkbench", () => {
     const markerIndex = rows.findIndex((row) => row.textContent.includes("No newline at end of file"));
     expect(changeIndex).toBeGreaterThan(-1);
     expect(markerIndex).toBeGreaterThan(changeIndex);
+  });
+
+  test("F8 derives diff toolbar totals from parsed hunks including triple-sign source lines", () => {
+    const patch = ["diff --git a/src/example.js b/src/example.js", "--- a/src/example.js", "+++ b/src/example.js", "@@ -1 +1 @@", "---bar", "+++foo"].join("\n");
+    render(<UnifiedDiffView patchText={patch} changedFiles={["src/example.js"]} additions={99} deletions={88} />);
+    expect(screen.getByLabelText("1 additions and 1 deletions")).toBeTruthy();
+    expect(screen.getByLabelText("1 additions and 1 deletions").textContent).toContain("+1");
+    expect(screen.getByLabelText("1 additions and 1 deletions").textContent).toContain("−1");
   });
 
   test("F12 orders same-millisecond tool and model spans by durable sequence", () => {

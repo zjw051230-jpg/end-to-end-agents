@@ -31,6 +31,46 @@ describe("run budget explore tool sub-budget", () => {
     expect(() => createRunBudget({ maxExploreToolCalls: -1 })).toThrow(/maxExploreToolCalls/);
     expect(() => createRunBudget({ maxExploreToolCalls: Infinity })).toThrow(/maxExploreToolCalls/);
   });
+
+  it("uses a tool-free plan turn when the Explore tool allowance is zero", async () => {
+    const harness = createHarness([
+      planTurn("Plan from the supplied repository context."),
+      readCodingTurn(),
+      (request) => editTurn(request, originalSearchLine, trimmedSearchLine, "zero-explore-edit"),
+      toolTurn("run_verification", { profileId: "full" }, "zero-explore-verification"),
+      toolTurn("finish", {}, "zero-explore-finish"),
+    ], { budgets: { maxToolCalls: 10, maxExploreToolCalls: 0 } });
+    const run = harness.controller.startRun({ requirement: "Trim search input", requirePlanApproval: false, requireDeliveryApproval: false });
+    await harness.controller.waitForIdle(run.id);
+    expect(harness.controller.getRun(run.id).status).toBe("verified");
+    expect(harness.provider.requests[0].tools).toBeUndefined();
+  });
+
+  it("admits one final tool-free Explore turn without exhausting its own turn budget", async () => {
+    const harness = createHarness([
+      planTurn("Plan from the supplied repository context."),
+      readCodingTurn(),
+      (request) => editTurn(request, originalSearchLine, trimmedSearchLine, "one-explore-edit"),
+      toolTurn("run_verification", { profileId: "full" }, "one-explore-verification"),
+      toolTurn("finish", {}, "one-explore-finish"),
+    ], { budgets: { maxExploreTurns: 1, maxToolCalls: 10 } });
+    const run = harness.controller.startRun({ requirement: "Trim search input", requirePlanApproval: false, requireDeliveryApproval: false });
+    await harness.controller.waitForIdle(run.id);
+    expect(harness.controller.getRun(run.id).status).toBe("verified");
+    expect(harness.provider.requests[0].tools).toBeUndefined();
+  });
+
+  it("enforces global tool exhaustion even when the explicit Explore allowance is larger", async () => {
+    const harness = createHarness([
+      multiReadExploreTurn(),
+      planTurn("Use the available exploration evidence."),
+    ], { budgets: { maxToolCalls: 1, maxExploreToolCalls: 5 } });
+    const run = harness.controller.startRun({ requirement: "Inspect service files", requirePlanApproval: false, requireDeliveryApproval: false });
+    await harness.controller.waitForIdle(run.id);
+    expect(harness.controller.getRun(run.id)).toMatchObject({ status: "failed", error: { code: "BUDGET_EXHAUSTED" } });
+    expect(harness.controller.getRun(run.id).error.code).not.toBe("EXPLORE_TOOL_BUDGET_REACHED");
+    expect(harness.controller.getRun(run.id).error.code).not.toBe("SCOPE_DENIED");
+  });
 });
 
 afterEach(() => {

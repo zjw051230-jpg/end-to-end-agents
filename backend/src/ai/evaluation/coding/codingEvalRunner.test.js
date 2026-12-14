@@ -4,8 +4,9 @@ const os = require("node:os");
 const { createScriptedProvider } = require("../../model");
 const { runHiddenAcceptance } = require("./acceptanceRunner");
 const { aggregateEvalMetrics } = require("./metrics");
-const { runCodingEvalSuite } = require("./codingEvalRunner");
-const { runAblationSuite, ABLATION_ARMS, isVerificationReceiptValid } = require("./ablationRunner");
+const { runCodingEvalSuite, resolveEvalBudgets } = require("./codingEvalRunner");
+const { runAblationSuite, ABLATION_ARMS, isVerificationReceiptValid, resolveAblationBudgets } = require("./ablationRunner");
+const { createRunBudget } = require("../../orchestration/runBudget");
 const { createAiRouter } = require("../../../routes/aiRoutes");
 const { TaskStore } = require("../../../runtime/taskStore");
 const { spawnSync } = require("node:child_process");
@@ -15,6 +16,14 @@ const baselineWorkspace = path.join(projectRoot, "fixtures/patchboard");
 const acceptanceRoot = path.join(projectRoot, "fixtures/coding-eval/acceptance");
 
 describe("coding agent evaluation harness", () => {
+  it("derives Explore tool allowance from smaller standalone and ablation global limits", () => {
+    const standalone = createRunBudget(resolveEvalBudgets({}, { maxToolCalls: 10 }));
+    const ablation = createRunBudget(resolveAblationBudgets({}, { maxToolCalls: 10 }));
+    expect(standalone.limits.maxExploreToolCalls).toBe(4);
+    expect(ablation.limits.maxExploreToolCalls).toBe(4);
+    expect(createRunBudget(resolveAblationBudgets({}, { maxToolCalls: 10, maxExploreToolCalls: 7 })).limits.maxExploreToolCalls).toBe(7);
+  });
+
   it("fails all hidden suites against the unchanged Patchboard baseline", async () => {
     for (const id of ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08"]) {
       const result = await runHiddenAcceptance({

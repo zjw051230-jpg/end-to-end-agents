@@ -38,7 +38,7 @@ async function runBoundedAgentLoop({
 
     const isFinalExploreTurn = phase === "explore" && (
       (Number.isFinite(budget.limits?.maxExploreTurns)
-        && budget.limits.maxExploreTurns > 1
+        && budget.limits.maxExploreTurns >= 1
         && allowance.snapshot.exploreTurns + 1 >= budget.limits.maxExploreTurns)
       || Boolean(budget.isExploreToolBudgetReached?.())
     );
@@ -128,7 +128,7 @@ async function runBoundedAgentLoop({
         messages.push(encodeToolResultMessage({ toolCallId, name, result }));
         continue;
       }
-      const allowanceForCall = budget.check(phase);
+      const allowanceForCall = budget.checkToolCall?.(phase) || budget.check(phase);
       if (!allowanceForCall.ok) {
         return { status: "failed", errorCode: allowanceForCall.code, reason: allowanceForCall.reason, turns, budget: allowanceForCall.snapshot };
       }

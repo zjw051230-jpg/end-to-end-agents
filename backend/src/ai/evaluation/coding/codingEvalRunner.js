@@ -58,7 +58,7 @@ async function runCodingEvalSuite({
         mode,
         modelClient,
         scriptedProvider: scriptedProvidersByTask?.[task.id],
-        budgets: { ...DEFAULT_RUN_BUDGETS, ...LIVE_DEFAULT_BUDGETS, ...(task.budgets || {}), ...(budgets || {}) },
+        budgets: resolveEvalBudgets(task.budgets, budgets),
         keepWorkspaces: keepWorkspaces === true,
         evaluationRoot,
         secrets,
@@ -94,6 +94,14 @@ async function runCodingEvalSuite({
     fs.writeFileSync(absoluteOutFile, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
   }
   return report;
+}
+
+function resolveEvalBudgets(taskBudgets = {}, suiteBudgets = {}) {
+  const resolved = { ...DEFAULT_RUN_BUDGETS, ...LIVE_DEFAULT_BUDGETS, ...(taskBudgets || {}), ...(suiteBudgets || {}) };
+  if (suiteBudgets?.maxExploreToolCalls === undefined && taskBudgets?.maxExploreToolCalls === undefined) {
+    delete resolved.maxExploreToolCalls;
+  }
+  return resolved;
 }
 
 async function runOneTask({ task, projectRoot, config, mode, modelClient, scriptedProvider, budgets, keepWorkspaces, evaluationRoot, secrets, workspaceManager: sharedWorkspaceManager, runTag = "", memoryEnabled = false, lessonMemoryStore, trial = 1 }) {
@@ -351,4 +359,4 @@ function redact(value, secrets) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secrets)]));
 }
 
-module.exports = { runCodingEvalSuite, runOneTask, defaultT01Turns, resolveTaskModelClient, modelName, readScopeViolations };
+module.exports = { runCodingEvalSuite, runOneTask, defaultT01Turns, resolveTaskModelClient, modelName, readScopeViolations, resolveEvalBudgets };

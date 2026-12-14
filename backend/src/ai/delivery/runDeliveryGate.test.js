@@ -51,6 +51,21 @@ describe("isolated run delivery gate", () => {
     expect(() => commitRunDelivery({ run: f.run, policy: f.policy })).toThrow(expect.objectContaining({ code: "DELIVERY_APPROVAL_REQUIRED", statusCode: 409 }));
   });
 
+  it("counts hunk lines beginning with triple signs and ignores file headers", () => {
+    f = fixture();
+    fs.writeFileSync(path.join(f.workspace, "change.txt"), "--bar\n");
+    git(f.workspace, "add", "change.txt");
+    git(f.workspace, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "baseline file");
+    f.run.workspace.baseCommit = git(f.workspace, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(f.workspace, "change.txt"), "++foo\n");
+    const preview = previewRunDelivery({ run: f.run, policy: f.policy });
+    expect(preview.patchText).toContain("--- a/change.txt");
+    expect(preview.patchText).toContain("+++ b/change.txt");
+    expect(preview.patchText).toContain("---bar");
+    expect(preview.patchText).toContain("+++foo");
+    expect(preview).toMatchObject({ additions: 1, deletions: 1 });
+  });
+
   it("requires a successful verification receipt", () => {
     f = fixture();
     f.run.latestVerificationReceipt = null;

@@ -1995,14 +1995,16 @@ body,
   white-space: nowrap;
 }
 .topbar-context {
+  display: flex;
   min-width: 0;
-  max-width: 240px;
+  max-width: 340px;
   overflow: hidden;
-  text-overflow: ellipsis;
+  gap: 6px;
   white-space: nowrap;
 }
-.topbar-context span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.topbar-context span[aria-hidden="true"] { flex: 0 0 auto; }
+.topbar-context .topbar-repo { flex: 0 1 auto; min-width: 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar-context .topbar-model { flex: 0 0 auto; max-width: none; overflow: visible; white-space: nowrap; }
+.topbar-context span[aria-hidden="true"] { flex: 0 0 auto; max-width: none; }
 .workspace-mode-toggle { flex-shrink: 0; white-space: nowrap; }
 
 .composer-footer {
