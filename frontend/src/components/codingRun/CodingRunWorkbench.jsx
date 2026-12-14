@@ -451,12 +451,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const elapsedTimerRef = useRef(null);
   const operationCounterRef = useRef(0);
   const submitOperationRef = useRef(0);
+  const latestCreateOperationRef = useRef(0);
   const followupOperationRef = useRef(0);
   const actionOperationRef = useRef(0);
   const liveSelectionRevisionRef = useRef(0);
   const pendingCreatedTaskIdRef = useRef(null);
   const initialLiveSelectionDoneRef = useRef(false);
   const deferredInitialLiveSelectionRef = useRef(false);
+  const deferredInitialTaskIdRef = useRef(null);
   const userSelectedLiveTaskRef = useRef(false);
 
   useEffect(() => {
@@ -515,7 +517,12 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
           return [...byId.values()].sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
         });
         initialLiveSelectionDoneRef.current = true;
-        if (modeRef.current !== "live") { deferredInitialLiveSelectionRef.current = true; return; }
+        if (modeRef.current !== "live") {
+          deferredInitialLiveSelectionRef.current = true;
+          const candidate = listedRuns.find((run) => isActiveStatus(run.status));
+          if (candidate && !userSelectedLiveTaskRef.current) deferredInitialTaskIdRef.current = candidate.id;
+          return;
+        }
         if (userSelectedLiveTaskRef.current || activeRunRef.current?.id) return;
         const newestPending = listedRuns.find((run) => isActiveStatus(run.status)) || null;
         if (newestPending) {
@@ -667,9 +674,12 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     const expectedPatchHash = activeRun?.patchSummary?.patchHash || activeRun?.pendingGate?.patchHash || "";
     const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const loadPatchArtifact = () => Promise.resolve()
-      .then(() => fetchArtifactContent(runId, "patch.diff"))
+      .then(() => {
+        if (modeRef.current !== "live" || runGenerationRef.current !== generation || selectedRunIdRef.current !== runId || !isCurrent()) return null;
+        return fetchArtifactContent(runId, "patch.diff");
+      })
       .then((artifact) => {
-        if (!isCurrent()) return;
+        if (!artifact || !isCurrent()) return;
         const content = artifact?.content;
         setPatchText(typeof content === "string" ? content : content ? JSON.stringify(content, null, 2) : "");
       })
@@ -751,7 +761,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     if (submittingRef.current || submitting || !requirement.trim()) return;
     const operationId = ++operationCounterRef.current;
     submitOperationRef.current = operationId;
+    latestCreateOperationRef.current = operationId;
+    liveSelectionRevisionRef.current += 1;
     const selectionRevision = liveSelectionRevisionRef.current;
+    const submittedRequirement = requirement.trim();
     submittingRef.current = true;
     setSubmitting(true);
     setLoadError("");
@@ -770,18 +783,18 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         const codingRun = { kind: "coding_run", ...newRun };
         setRuns((current) => [codingRun, ...current.filter((run) => run.id !== codingRun.id)]);
         if (modeRef.current === "demo") {
-          if (liveSelectionRevisionRef.current === selectionRevision) pendingCreatedTaskIdRef.current = { id: codingRun.id, revision: selectionRevision };
-        } else if (modeRef.current === "live" && runGenerationRef.current === generation && liveSelectionRevisionRef.current === selectionRevision) {
-          liveSelectionRevisionRef.current += 1;
+          if (liveSelectionRevisionRef.current === selectionRevision) pendingCreatedTaskIdRef.current = { id: codingRun.id, revision: selectionRevision, requirement: submittedRequirement };
+        } else if (modeRef.current === "live" && latestCreateOperationRef.current === operationId && liveSelectionRevisionRef.current === selectionRevision) {
           runGenerationRef.current += 1;
           selectedRunIdRef.current = codingRun.id;
           activeRunRef.current = codingRun;
           setActiveRun(codingRun);
           setTraceOpen(false);
           setDiffDrawerOpen(false);
+          setRequirement((current) => current.trim() === submittedRequirement ? "" : current);
         }
       }
-      if (modeRef.current === "live" && runGenerationRef.current === generation) setRequirement("");
+      if (modeRef.current === "live" && latestCreateOperationRef.current === operationId && liveSelectionRevisionRef.current === selectionRevision && requirementRef.current?.value.trim() === submittedRequirement) setRequirement("");
     } catch (requestError) {
       if (modeRef.current === "live" && runGenerationRef.current === generation) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to start the run");
     } finally {
@@ -911,6 +924,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   function selectRun(run) {
+    if (modeRef.current === "live" && run.id === activeRunRef.current?.id) return;
     liveSelectionRevisionRef.current += 1;
     userSelectedLiveTaskRef.current = true;
     pendingCreatedTaskIdRef.current = null;
@@ -1037,26 +1051,48 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       });
       let target = null;
       if (pending && pending.revision === selectionRevision && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => run.id === pending.id) || runs.find((run) => run.id === pending.id) || null;
-      if (!target && shouldAutoSelect && !userSelectedLiveTaskRef.current && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => isActiveStatus(run.status)) || null;
+      if (!target && shouldAutoSelect && !userSelectedLiveTaskRef.current && liveSelectionRevisionRef.current === selectionRevision) target = listedRuns.find((run) => isActiveStatus(run.status)) || runs.find((run) => run.id === deferredInitialTaskIdRef.current && isActiveStatus(run.status)) || null;
       if (target && liveSelectionRevisionRef.current === selectionRevision && runGenerationRef.current === generation) {
         pendingCreatedTaskIdRef.current = null;
         userSelectedLiveTaskRef.current = false;
         activeRunRef.current = target;
         selectedRunIdRef.current = target.id;
         setActiveRun(target);
+        if (pending?.requirement) setRequirement((current) => current.trim() === pending.requirement ? "" : current);
+        if (modeRef.current !== "live" || runGenerationRef.current !== generation || liveSelectionRevisionRef.current !== selectionRevision || selectedRunIdRef.current !== target.id) return;
         fetchTask(target.id).then((response) => {
           const snapshot = runFromResponse(response);
           if (modeRef.current === "live" && runGenerationRef.current === generation && selectedRunIdRef.current === target.id && snapshot?.id === target.id) updateRun(snapshot);
         }).catch(() => {});
       } else if (activeRunRef.current?.id) {
         const selectedId = activeRunRef.current.id;
+        if (modeRef.current !== "live" || runGenerationRef.current !== generation || liveSelectionRevisionRef.current !== selectionRevision || selectedRunIdRef.current !== selectedId) return;
         fetchTask(selectedId).then((response) => {
           const snapshot = runFromResponse(response);
           if (modeRef.current === "live" && runGenerationRef.current === generation && selectedRunIdRef.current === selectedId && snapshot?.id === selectedId) updateRun(snapshot);
         }).catch(() => {});
       }
+      if (modeRef.current === "live" && runGenerationRef.current === generation) {
+        deferredInitialLiveSelectionRef.current = false;
+        deferredInitialTaskIdRef.current = null;
+      }
+    }).catch(() => {
+      if (modeRef.current !== "live" || runGenerationRef.current !== generation) return;
+      if (shouldAutoSelect && deferredInitialTaskIdRef.current && !userSelectedLiveTaskRef.current && liveSelectionRevisionRef.current === selectionRevision) {
+        const target = runs.find((run) => run.id === deferredInitialTaskIdRef.current && isActiveStatus(run.status));
+        if (target) {
+          activeRunRef.current = target;
+          selectedRunIdRef.current = target.id;
+          setActiveRun(target);
+          if (modeRef.current === "live" && runGenerationRef.current === generation && liveSelectionRevisionRef.current === selectionRevision && selectedRunIdRef.current === target.id) fetchTask(target.id).then((response) => {
+            const snapshot = runFromResponse(response);
+            if (modeRef.current === "live" && runGenerationRef.current === generation && selectedRunIdRef.current === target.id && snapshot?.id === target.id) updateRun(snapshot);
+          }).catch(() => {});
+        }
+      }
       deferredInitialLiveSelectionRef.current = false;
-    }).catch(() => {});
+      deferredInitialTaskIdRef.current = null;
+    });
   }
 
   useEffect(() => {

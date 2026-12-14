@@ -23,6 +23,24 @@ describe("curated demo fixtures", () => {
       const verificationIds = events.filter((item) => item.type === "verification.completed").map((item) => item.verificationId);
       expect(verificationIds.every(Boolean)).toBe(true);
       expect(new Set(verificationIds).size).toBe(verificationIds.length);
+      let currentPatchHash = "";
+      let currentReviewGeneration = 0;
+      for (const step of scenario.steps) {
+        if (step.statePatch.patchSummary?.patchHash) currentPatchHash = step.statePatch.patchSummary.patchHash;
+        if (step.statePatch.reviewGeneration !== undefined) currentReviewGeneration = Number(step.statePatch.reviewGeneration);
+        for (const item of step.events) {
+          if (item.type === "verification.completed") {
+            const receipt = item.payload?.receipt || item.payload;
+            expect(receipt.patchHash || item.payload?.patchHash).toBe(currentPatchHash);
+            const eventGeneration = item.payload.reviewGeneration ?? receipt.reviewGeneration;
+            if (eventGeneration !== undefined) expect(Number(eventGeneration)).toBe(currentReviewGeneration);
+          }
+          if (item.type === "delivery.preview_ready") {
+            expect(item.payload.patchHash).toBe(currentPatchHash);
+            if (item.payload.reviewGeneration !== undefined) expect(Number(item.payload.reviewGeneration)).toBe(currentReviewGeneration);
+          }
+        }
+      }
       expect(events.filter((item) => item.type === "tool.completed" && item.payload.tool === "edit_file").every((item) => typeof item.payload.relativePath === "string" && item.payload.relativePath.length > 0)).toBe(true);
       for (const step of scenario.steps) {
         expect(Object.keys(step.statePatch)).toEqual(expect.arrayContaining(["status", "plan", "patchSummary", "patchText", "changedFiles", "additions", "deletions", "latestVerificationReceipt", "reviewGeneration", "approvals", "pendingGate", "spans", "timeline", "usage"]));
@@ -63,6 +81,35 @@ describe("curated demo fixtures", () => {
     expect(generationTwo.run.approvals).toEqual({});
     expect(generationTwo.events.some((item) => item.type === "approval.invalidated")).toBe(true);
     expect(projectDemoSnapshot(scenario, 4)).toEqual(generationOne);
+  });
+
+  test("verification and preview readiness require the current generation and explicit patch hash", () => {
+    const hash = "reused-patch-hash";
+    const event = (type, seq, payload) => ({ type, seq, payload });
+    const scenario = {
+      id: "generation-binding", requirement: "review generation binding", steps: [
+        { id: "patch", phase: "coding", progressStage: 2, blockKind: "coding", delayMs: 0,
+          statePatch: { status: "running", reviewGeneration: 2, patchSummary: { patchHash: hash, changedFiles: ["src/a.js"] }, patchText: "diff --git a/src/a.js b/src/a.js" },
+          events: [
+            event("verification.completed", 1, { reviewGeneration: 1, receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 2, { reviewGeneration: 1, patchHash: hash, checklist: { ready: true } }),
+            event("verification.completed", 3, { receipt: { passed: true } }),
+          ] },
+        { id: "review", phase: "delivery", progressStage: 3, blockKind: "delivery", delayMs: 0,
+          judgeNote: { summary: "Review projection" },
+          statePatch: { status: "verified", reviewGeneration: 2 },
+          events: [
+            event("verification.completed", 4, { reviewGeneration: 2, receipt: { passed: true, patchHash: hash } }),
+            event("delivery.preview_ready", 5, { reviewGeneration: 2, patchHash: hash, checklist: { ready: true } }),
+            event("verification.completed", 6, { reviewGeneration: 2, receipt: { passed: false, patchHash: hash } }),
+          ] },
+      ],
+    };
+    const beforeCurrentReceipt = projectDemoSnapshot(scenario, 0);
+    expect(beforeCurrentReceipt.delivery.checklist.ready).toBe(false);
+    const afterFailedReceipt = projectDemoSnapshot(scenario, 1);
+    expect(afterFailedReceipt.delivery.checklist.ready).toBe(false);
+    expect(afterFailedReceipt.delivery.status).toBe("pending_verification");
   });
 });
 

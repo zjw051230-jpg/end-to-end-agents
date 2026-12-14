@@ -656,6 +656,117 @@ describe("CodingRunWorkbench", () => {
     expect(Source.sources[0].closed).toBe(false);
   });
 
+  test("clicking the selected live task keeps pending approval and follow-up controls locked", async () => {
+    const run = createRun({ id: "same-pending", status: "awaiting_plan_approval" });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ run });
+    let resolveApproval;
+    approveRunGate.mockImplementation(() => new Promise((resolve) => { resolveApproval = resolve; }));
+    const approvalView = render(<CodingRunWorkbench />);
+    const history = await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ });
+    fireEvent.click(screen.getByRole("button", { name: "批准并执行" }));
+    expect(screen.getByRole("button", { name: "批准并执行" }).disabled).toBe(true);
+    fireEvent.click(history);
+    expect(screen.getByRole("button", { name: "批准并执行" }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "批准并执行" }));
+    expect(approveRunGate).toHaveBeenCalledTimes(1);
+    await act(async () => resolveApproval({ run: createRun({ ...run, status: "running" }) }));
+    approvalView.unmount();
+
+    const followRun = createRun({ id: "same-follow-up", status: "verified", workspace: { workspacePath: "/tmp/follow-up" } });
+    fetchTasks.mockResolvedValue({ tasks: [followRun] });
+    fetchTask.mockResolvedValue({ run: followRun });
+    let resolveFollowup;
+    submitRunFollowup.mockImplementation(() => new Promise((resolve) => { resolveFollowup = resolve; }));
+    const followView = render(<CodingRunWorkbench />);
+    const followHistory = await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ });
+    fireEvent.change(screen.getByLabelText("Follow-up instruction"), { target: { value: "Add a boundary case" } });
+    fireEvent.click(screen.getByRole("button", { name: /继续执行/ }));
+    expect(screen.getByRole("button", { name: /正在继续/ }).disabled).toBe(true);
+    fireEvent.click(followHistory);
+    expect(screen.getByRole("button", { name: /正在继续/ }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /正在继续/ }));
+    expect(submitRunFollowup).toHaveBeenCalledTimes(1);
+    await act(async () => resolveFollowup({ run: createRun({ ...followRun, status: "running" }) }));
+    followView.unmount();
+  });
+
+  test("a create resolving after exit reconciliation selects unless a newer live selection superseded it", async () => {
+    let resolveCreate;
+    const created = createRun({ id: "late-created", status: "running", requirement: "Late created run" });
+    submitAutonomousRun.mockReturnValue(new Promise((resolve) => { resolveCreate = resolve; }));
+    fetchTasks.mockResolvedValue({ tasks: [] });
+    render(<CodingRunWorkbench />);
+    fireEvent.change(await screen.findByLabelText("Autonomous requirement"), { target: { value: "Late created run" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(2));
+    await act(async () => resolveCreate({ run: created }));
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
+    const createdItem = await screen.findByRole("button", { name: /选择任务：Late created run/ });
+    expect(createdItem.className).toContain("selected");
+
+    let resolveSecond;
+    const second = createRun({ id: "late-superseded", status: "running", requirement: "Superseded create" });
+    submitAutonomousRun.mockReturnValue(new Promise((resolve) => { resolveSecond = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: /新建任务/ }));
+    fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "Superseded create" } });
+    fireEvent.click(screen.getByRole("button", { name: /开始执行/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: /选择任务：Late created run/ }));
+    await act(async () => resolveSecond({ run: second }));
+    expect(screen.getByRole("button", { name: /选择任务：Late created run/ }).className).toContain("selected");
+    expect((await screen.findByRole("button", { name: /选择任务：Superseded create/ })).className).not.toContain("selected");
+  });
+
+  test("exit falls back to the active task retained from the initial list during demo", async () => {
+    let resolveInitial;
+    const initial = createRun({ id: "deferred-active", status: "running", requirement: "Initial active task" });
+    fetchTasks.mockReturnValueOnce(new Promise((resolve) => { resolveInitial = resolve; })).mockResolvedValueOnce({ tasks: [] });
+    fetchTask.mockResolvedValue({ run: initial });
+    render(<CodingRunWorkbench />);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    await act(async () => resolveInitial({ tasks: [initial] }));
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
+    const selected = await screen.findByRole("button", { name: /选择任务：Initial active task/ });
+    await waitFor(() => expect(fetchTask).toHaveBeenCalledWith("deferred-active"));
+    expect(selected.className).toContain("selected");
+  });
+
+  test("exit reconciliation does not issue a snapshot request after immediate demo re-entry", async () => {
+    let resolveExitList;
+    const initial = createRun({ id: "reentry-active", status: "running", requirement: "Re-entry active task" });
+    fetchTasks.mockResolvedValueOnce({ tasks: [initial] }).mockReturnValueOnce(new Promise((resolve) => { resolveExitList = resolve; })).mockResolvedValue({ tasks: [] });
+    render(<CodingRunWorkbench />);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    await act(async () => resolveExitList({ tasks: [initial] }));
+    expect(fetchTask).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(3));
+    expect(fetchTask).toHaveBeenCalledWith("reentry-active");
+  });
+
+  test("demo diff is a shell sibling and one Escape closes the modal opened from More", async () => {
+    render(<CodingRunWorkbench />);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: "查看变更" }));
+    const drawer = screen.getByRole("complementary", { name: "代码变更审阅" });
+    const shell = drawer.parentElement;
+    expect(shell.className).toContain("demo-thread-shell--diff");
+    expect(shell.querySelector(".demo-thread").contains(drawer)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "展示修改前后" }).at(-1));
+    expect(screen.getByRole("button", { name: "更多" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("dialog", { name: /精准修复/ })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   test("closes the live stream on approval rejection", async () => {
     const Source = MockEventSource();
     vi.stubGlobal("EventSource", Source);

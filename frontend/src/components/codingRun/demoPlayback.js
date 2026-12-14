@@ -53,10 +53,16 @@ export function projectDemoSnapshot(scenario, cursor) {
       if (item.type === "plan.generated" && !run.plan) run.plan = clone(step.statePatch.plan || item.payload.plan || null);
       if (item.type === "run.followup") followUps.push({ instruction: item.payload.instruction, seq: item.seq, timestamp: item.timestamp, reviewGeneration: item.payload.reviewGeneration });
       if (item.type === "verification.completed") {
-        run.latestVerificationReceipt = clone(item.payload.receipt || item.payload);
-        const receipt = run.latestVerificationReceipt;
-        if (receipt.passed === true && (!receipt.patchHash || receipt.patchHash === run.patchSummary?.patchHash)) verifiedPatchHash = run.patchSummary?.patchHash || receipt.patchHash;
-        else verifiedPatchHash = null;
+        const receipt = item.payload.receipt || item.payload;
+        const eventGeneration = item.payload.reviewGeneration ?? receipt.reviewGeneration;
+        const patchHash = receipt.patchHash || item.payload.patchHash;
+        const currentPatchHash = run.patchSummary?.patchHash;
+        const isCurrentVerification = Boolean(currentPatchHash && patchHash && patchHash === currentPatchHash
+          && (eventGeneration === undefined || Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1)));
+        if (!isCurrentVerification) continue;
+        run.latestVerificationReceipt = clone(receipt);
+        if (receipt.passed === true) verifiedPatchHash = currentPatchHash;
+        else { verifiedPatchHash = null; preview = null; run.delivery = null; }
       }
       if (item.type === "approval.granted") {
         const gate = item.payload.gate || "delivery";
@@ -67,7 +73,11 @@ export function projectDemoSnapshot(scenario, cursor) {
       if (item.type === "approval.requested") run.pendingGate = { ...item.payload };
       if (item.type === "delivery.preview_ready") {
         const payload = clone(item.payload);
-        preview = payload.patchHash === run.patchSummary?.patchHash && verifiedPatchHash === run.patchSummary?.patchHash ? payload : null;
+        const currentPatchHash = run.patchSummary?.patchHash;
+        const eventGeneration = payload.reviewGeneration;
+        preview = Boolean(currentPatchHash && payload.patchHash && payload.patchHash === currentPatchHash
+          && (eventGeneration === undefined || Number(eventGeneration) === Number(run.reviewGeneration || currentGeneration || 1))
+          && verifiedPatchHash === currentPatchHash) ? payload : null;
       }
     }
     if (step.blockKind === "plan" && !messages.some((message) => message.kind === "plan" && message.stepIndex === index)) {

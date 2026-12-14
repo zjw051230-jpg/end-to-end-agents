@@ -70,7 +70,7 @@ describe("BeforeAfterModal", () => {
   test("filters and creates demo 2 issues without submitting navigation, and toggles demo 3 archived counts", () => {
     const demoTwo = renderModal("demo-cross-stack");
     const priorityFilter = screen.getByRole("combobox", { name: "优先级筛选" });
-    expect(priorityFilter.style.height).toBe("34px");
+    expect(priorityFilter.style.height).toBe("36px");
     expect(priorityFilter.style.whiteSpace).toBe("nowrap");
     fireEvent.change(priorityFilter, { target: { value: "High" } });
     expect(screen.getAllByText("Improve dashboard filters")).toHaveLength(2);
@@ -78,7 +78,7 @@ describe("BeforeAfterModal", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "优先级筛选" }), { target: { value: "全部" } });
     fireEvent.change(screen.getByRole("textbox", { name: "新任务标题" }), { target: { value: "Judge added task" } });
     const newPriority = screen.getByRole("combobox", { name: "新任务优先级" });
-    expect(newPriority.style.height).toBe("34px");
+    expect(newPriority.style.height).toBe("36px");
     fireEvent.change(newPriority, { target: { value: "high" } });
     const form = screen.getByRole("textbox", { name: "新任务标题" }).closest("form");
     const submit = createEvent.submit(form, { bubbles: true, cancelable: true });
