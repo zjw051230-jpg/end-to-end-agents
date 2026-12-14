@@ -61,6 +61,24 @@ describe("curated demo fixtures", () => {
     }
   });
 
+  test("recorded steps expose monotonic video clocks and cumulative trace spans", () => {
+    for (const scenario of DEMO_SCENARIOS) {
+      const seconds = scenario.steps.map((step) => step.elapsedSec);
+      expect(seconds.every(Number.isInteger)).toBe(true);
+      expect(seconds[0]).toBe(0);
+      expect(seconds.every((value, index) => index === 0 || value >= seconds[index - 1])).toBe(true);
+      scenario.steps.forEach((step, index) => {
+        expect(step.timelineLabel).toBeTruthy();
+        expect(step.statePatch.trace.totalDurationMs).toBe(step.elapsedSec * 1000);
+        expect(step.statePatch.trace.spans.length).toBe(index + 1);
+      });
+      const projected = projectDemoSnapshot(scenario, 0);
+      expect(projected.timelineNodes).toHaveLength(scenario.steps.length);
+      expect(projected.elapsedSec).toBe(0);
+      expect(projected.totalDurationSec).toBe(seconds.at(-1));
+    }
+  });
+
   test("projection rewinds without leaking future patch, receipt, approval, or follow-up state", () => {
     for (const scenario of DEMO_SCENARIOS) {
       const final = projectDemoSnapshot(scenario, 999);
@@ -156,6 +174,31 @@ describe("curated demo fixtures", () => {
 });
 
 describe("useDemoPlayback", () => {
+  test("autoplay crosses approval gates and completes the full recording", () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useDemoPlayback());
+    act(() => result.current.startScenario("demo-bugfix", { autoplay: true, autoAdvanceGates: true }));
+    expect(result.current.status).toBe("playing");
+    for (let step = 0; step < 7; step += 1) act(() => vi.advanceTimersByTime(2500));
+    expect(result.current.cursor).toBe(6);
+    expect(result.current.status).toBe("completed");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("seek clamps to a step and cancels the active playback timer", () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useDemoPlayback());
+    act(() => result.current.startScenario("demo-cross-stack", { autoplay: true, autoAdvanceGates: true }));
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => result.current.seek(4));
+    expect(result.current.cursor).toBe(4);
+    expect(result.current.status).toBe("paused");
+    expect(vi.getTimerCount()).toBe(0);
+    act(() => result.current.seek(999));
+    expect(result.current.cursor).toBe(8);
+    expect(result.current.status).toBe("completed");
+  });
+
   test("autoplay stops at gates and either gate control advances exactly one step", () => {
     vi.useFakeTimers();
     const { result } = renderHook(() => useDemoPlayback());

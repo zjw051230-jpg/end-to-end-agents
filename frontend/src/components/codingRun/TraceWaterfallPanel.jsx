@@ -28,9 +28,10 @@ function isVerifyEntry(entry) {
 
 function spanRecords(run) {
   const models = Array.isArray(run?.spans) ? run.spans : [];
+  const recordedSpans = Array.isArray(run?.trace?.spans) ? run.trace.spans : [];
   const timeline = Array.isArray(run?.timeline) ? run.timeline : [];
   return [
-    ...models.map((span, index) => ({
+    ...[...models, ...recordedSpans].map((span, index) => ({
       ...span,
       kind: "model",
       phase: phaseName(span.phase),

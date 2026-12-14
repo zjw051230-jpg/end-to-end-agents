@@ -114,25 +114,31 @@ export function projectDemoSnapshot(scenario, cursor) {
   return {
     run, events, blocks, delivery, patchText, currentStep: clone(currentStep),
     judgeNote: clone(currentStep?.judgeNote || null), hasPatchAtCursor, stepIndex, totalSteps,
+    elapsedSec: currentStep?.elapsedSec ?? 0,
+    totalDurationSec: scenario?.steps?.[totalSteps - 1]?.elapsedSec ?? 0,
+    timelineNodes: (scenario?.steps || []).map((step, index) => ({
+      index, id: step.id, label: step.timelineLabel || step.phase || "阶段", phase: step.phase,
+      elapsedSec: step.elapsedSec ?? 0, requiresGate: Boolean(step.requiresGate), reached: index <= stepIndex, active: index === stepIndex,
+    })),
   };
 }
 
-const initialState = { scenarioId: null, cursor: 0, status: "idle", speed: 1, sessionId: 0 };
+const initialState = { scenarioId: null, cursor: 0, status: "idle", speed: 1, sessionId: 0, autoAdvanceGates: false };
 function reducer(state, action) {
-  if (action.type === "START") return { scenarioId: action.scenarioId, cursor: 0, status: "paused", speed: 1, sessionId: action.sessionId };
+  if (action.type === "START") return { scenarioId: action.scenarioId, cursor: 0, status: action.autoplay ? "playing" : "paused", speed: 1, sessionId: action.sessionId, autoAdvanceGates: action.autoAdvanceGates };
   if (action.type === "EXIT") return { ...initialState, sessionId: action.sessionId };
   if (action.type === "TICK") {
     if (state.status !== "playing" || state.sessionId !== action.sessionId || state.cursor !== action.expectedCursor) return state;
     const scenario = DEMO_SCENARIOS.find((item) => item.id === state.scenarioId);
     const nextCursor = Math.min(state.cursor + 1, (scenario?.steps.length || 1) - 1);
-    const status = nextCursor >= (scenario?.steps.length || 1) - 1 ? "completed" : scenario?.steps[nextCursor]?.requiresGate ? "waiting_gate" : "playing";
+    const status = nextCursor >= (scenario?.steps.length || 1) - 1 ? "completed" : scenario?.steps[nextCursor]?.requiresGate && !state.autoAdvanceGates ? "waiting_gate" : "playing";
     return { ...state, cursor: nextCursor, status };
   }
   if (action.type === "PLAY") {
     if (!state.scenarioId) return state;
     const scenario = DEMO_SCENARIOS.find((item) => item.id === state.scenarioId);
     if (state.cursor >= (scenario?.steps.length || 1) - 1) return { ...state, status: "completed" };
-    if (scenario?.steps[state.cursor]?.requiresGate) return { ...state, status: "waiting_gate" };
+    if (scenario?.steps[state.cursor]?.requiresGate && !state.autoAdvanceGates) return { ...state, status: "waiting_gate" };
     return { ...state, status: "playing" };
   }
   if (action.type === "PAUSE") return { ...state, status: state.scenarioId ? "paused" : "idle", sessionId: action.sessionId ?? state.sessionId };
@@ -143,12 +149,18 @@ function reducer(state, action) {
     return { ...state, cursor, status: cursor >= (scenario?.steps.length || 1) - 1 ? "completed" : "paused", sessionId: action.sessionId };
   }
   if (action.type === "PREV") return { ...state, cursor: Math.max(0, state.cursor - 1), status: "paused", sessionId: action.sessionId };
+  if (action.type === "SEEK") {
+    const scenario = DEMO_SCENARIOS.find((item) => item.id === state.scenarioId);
+    const lastIndex = Math.max(0, (scenario?.steps.length || 1) - 1);
+    const cursor = Math.max(0, Math.min(lastIndex, Math.floor(Number(action.stepIndex) || 0)));
+    return { ...state, cursor, status: cursor >= lastIndex ? "completed" : "paused", sessionId: action.sessionId };
+  }
   if (action.type === "SPEED") return { ...state, speed: action.speed, status: state.status === "playing" ? "paused" : state.status, sessionId: action.sessionId };
   if (action.type === "SKIP") {
     const scenario = DEMO_SCENARIOS.find((item) => item.id === state.scenarioId);
     return { ...state, cursor: Math.max(0, (scenario?.steps.length || 1) - 1), status: "completed", sessionId: action.sessionId };
   }
-  if (action.type === "REPLAY") return { ...state, cursor: 0, status: "paused", sessionId: action.sessionId };
+  if (action.type === "REPLAY") return { ...state, cursor: 0, status: action.autoplay ? "playing" : "paused", sessionId: action.sessionId };
   return state;
 }
 
@@ -156,9 +168,10 @@ export function useDemoPlayback() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const sessionRef = useRef(0);
   const bump = () => { sessionRef.current += 1; return sessionRef.current; };
-  const startScenario = useCallback((scenarioId) => {
+  const startScenario = useCallback((scenarioId, options = {}) => {
     if (!DEMO_SCENARIOS.some((scenario) => scenario.id === scenarioId)) return;
-    dispatch({ type: "START", scenarioId, sessionId: bump() });
+    const autoplay = options.autoplay ?? false;
+    dispatch({ type: "START", scenarioId, autoplay, autoAdvanceGates: options.autoAdvanceGates ?? autoplay, sessionId: bump() });
   }, []);
   const exit = useCallback(() => dispatch({ type: "EXIT", sessionId: bump() }), []);
   const play = useCallback(() => { bump(); dispatch({ type: "PLAY" }); }, []);
@@ -166,10 +179,11 @@ export function useDemoPlayback() {
   const togglePlay = useCallback(() => state.status === "playing" ? pause() : play(), [pause, play, state.status]);
   const next = useCallback(() => dispatch({ type: "NEXT", sessionId: bump() }), []);
   const prev = useCallback(() => dispatch({ type: "PREV", sessionId: bump() }), []);
+  const seek = useCallback((stepIndex) => dispatch({ type: "SEEK", stepIndex, sessionId: bump() }), []);
   const advanceGate = useCallback(() => dispatch({ type: "ADVANCE_GATE", sessionId: bump() }), []);
   const setSpeed = useCallback((speed) => { if (speed === 1 || speed === 2) dispatch({ type: "SPEED", speed, sessionId: bump() }); }, []);
   const skipToEnd = useCallback(() => dispatch({ type: "SKIP", sessionId: bump() }), []);
-  const replay = useCallback(() => dispatch({ type: "REPLAY", sessionId: bump() }), []);
+  const replay = useCallback((options = {}) => dispatch({ type: "REPLAY", autoplay: options.autoplay ?? false, sessionId: bump() }), []);
 
   useEffect(() => {
     if (state.status !== "playing") return undefined;
@@ -185,5 +199,5 @@ export function useDemoPlayback() {
   useEffect(() => () => { sessionRef.current += 1; }, []);
   const scenario = DEMO_SCENARIOS.find((item) => item.id === state.scenarioId) || null;
   const projection = scenario ? projectDemoSnapshot(scenario, state.cursor) : null;
-  return { ...state, scenario, projection, startScenario, exit, play, pause, togglePlay, next, prev, advanceGate, setSpeed, skipToEnd, replay };
+  return { ...state, scenario, projection, startScenario, exit, play, pause, togglePlay, next, prev, seek, advanceGate, setSpeed, skipToEnd, replay };
 }

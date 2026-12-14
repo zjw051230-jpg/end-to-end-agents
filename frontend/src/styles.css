@@ -2327,7 +2327,13 @@ body,
 .demo-preset-strip > div { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
 .demo-preset-button { display: grid; min-width: 0; gap: 4px; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 9px; background: #f9fafb; color: #111827; font: inherit; font-weight: 650; cursor: pointer; text-align: left; transition: background-color 140ms ease, border-color 140ms ease; }
 .demo-preset-button:hover, .demo-preset-button:focus-visible { border-color: #6b7280; background: #fff; }
+.demo-preset-button.is-armed { border-color: #111827; background: #f3f4f6; box-shadow: 0 0 0 2px rgba(17,24,39,.08); }
 .demo-preset-button small { color: #6b7280; font-size: 12px; font-weight: 400; }
+.demo-preset-button .demo-armed-pill { justify-self: start; padding: 2px 6px; border-radius: 999px; background: #111827; color: #fff; font-size: 10px; font-weight: 650; }
+.armed-demo-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 9px 12px; border: 1px solid #d1d5db; border-radius: 9px; background: #f8fafc; color: #475569; font-size: 12px; }
+.armed-demo-banner button { flex: 0 0 auto; padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; color: #374151; font: inherit; cursor: pointer; }
+.run-start-button--demo { border-color: #111827 !important; background: #111827 !important; color: #fff !important; }
+.run-start-button--demo:hover { background: #273449 !important; }
 .rail-demo-group { display: grid; gap: 5px; margin: 12px 0 18px; padding: 10px; border: 1px solid #e5e7eb; border-radius: 10px; background: #fff; }
 .rail-demo-group > strong { color: #4b5563; font-size: 11px; }
 .rail-demo-group button { min-width: 0; padding: 7px 8px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: #374151; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
@@ -2338,6 +2344,24 @@ body,
 .demo-control-bar button, .demo-header-actions button, .demo-completion-card button, .demo-more-wrap > button { min-height: 34px; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 7px; background: #fff; color: #111827; font: inherit; font-size: 13px; cursor: pointer; }
 .demo-offline-badge { padding: 6px 9px; border: 1px solid #d1d5db; border-radius: 999px; background: #f9fafb; font-size: 12px; }
 .demo-step-count { color: #4b5563; font-size: 13px; font-variant-numeric: tabular-nums; }
+.demo-video-timeline { display: grid; gap: 8px; padding: 9px 16px 10px; border-bottom: 1px solid #e5e7eb; background: #fafbfc; }
+.demo-video-timeline-header { display: flex; align-items: center; gap: 12px; color: #6b7280; font-size: 11px; font-variant-numeric: tabular-nums; }
+.demo-video-timeline-header strong { color: #111827; font-size: 12px; }
+.demo-video-timeline-header > span:last-child { margin-left: auto; }
+.demo-play-status { display: inline-flex; align-items: center; gap: 6px; color: #4b5563; }
+.demo-play-status i { width: 7px; height: 7px; border-radius: 50%; background: #9ca3af; }
+.demo-play-status--playing i { background: #16a34a; box-shadow: 0 0 0 3px rgba(22,163,74,.12); animation: demo-play-pulse 1.5s ease-in-out infinite; }
+.demo-play-status--completed i { background: #2563eb; }
+@keyframes demo-play-pulse { 50% { box-shadow: 0 0 0 5px rgba(22,163,74,0); } }
+.demo-video-progress { height: 4px; overflow: hidden; border-radius: 999px; background: #e5e7eb; }
+.demo-video-progress > span { display: block; height: 100%; border-radius: inherit; background: #111827; transition: width 240ms ease; }
+.demo-video-nodes { display: flex; gap: 6px; margin: 0; padding: 0 0 3px; overflow-x: auto; list-style: none; }
+.demo-video-nodes li { flex: 1 0 70px; min-width: 0; }
+.demo-video-nodes button { display: grid; width: 100%; gap: 3px; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: #6b7280; font: inherit; text-align: left; cursor: pointer; }
+.demo-video-nodes button:hover, .demo-video-nodes button.is-reached { color: #374151; background: #f3f4f6; }
+.demo-video-nodes button.is-active { border-color: #9ca3af; background: #fff; color: #111827; }
+.demo-video-nodes button span { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.demo-video-nodes button small { color: #9ca3af; font-size: 10px; font-variant-numeric: tabular-nums; }
 .demo-control-buttons { display: flex; flex-wrap: wrap; gap: 5px; }
 .demo-control-bar .demo-showcase-button { border-color: #111827; background: #111827; color: #fff; font-weight: 650; }
 .demo-more-wrap { position: relative; }
@@ -2377,6 +2401,7 @@ body,
 .demo-action-pill summary { cursor: pointer; font-weight: 600; }
 .demo-action-pill ul { margin: 8px 0 0; padding-left: 19px; }
 .demo-gate-button { justify-self: start; padding: 8px 11px; border: 1px solid #111827; border-radius: 7px; background: #111827; color: #fff; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; }
+.demo-auto-gate-hint { align-self: center; color: #6b7280; font-size: 11px; }
 .demo-completion-card { padding: 14px; border: 1px solid #d1d5db; border-radius: 10px; background: #f9fafb; }
 .demo-completion-card h2 { margin: 0 0 6px; font-size: 16px; }
 .demo-completion-card p, .demo-completion-card ul { font-size: 13px; }
@@ -2399,6 +2424,7 @@ body,
   .demo-preset-strip > div { grid-template-columns: minmax(0,1fr); }
   .demo-thread-header { padding: 13px 12px 10px; }
   .demo-control-bar { gap: 6px; padding: 8px; }
+  .demo-video-timeline { padding-right: 9px; padding-left: 9px; }
   .demo-thread-content { padding: 10px 10px 24px; }
   .demo-progress { padding: 10px; }
   .demo-diff-drawer { position: fixed; z-index: 40; top: 52px; right: 0; bottom: 0; width: min(100vw,520px); height: calc(100vh - 52px); }

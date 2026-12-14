@@ -409,6 +409,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
   const [selectedStarter, setSelectedStarter] = useState("");
+  const [armedDemoId, setArmedDemoId] = useState(null);
   const [targetPath, setTargetPath] = useState("");
   const [selectedTargetMode, setSelectedTargetMode] = useState("default");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -430,8 +431,11 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [followupStreamNonce, setFollowupStreamNonce] = useState(0);
   const requirementRef = useRef(null);
   const followupRef = useRef(null);
+  const armedDemoIdRef = useRef(null);
   const appendRequirementTranscript = useCallback((text) => {
     draftRevisionRef.current += 1;
+    armedDemoIdRef.current = null;
+    setArmedDemoId(null);
     setRequirement((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`);
   }, []);
   const appendFollowupTranscript = useCallback((text) => setFollowupInstruction((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`), []);
@@ -758,9 +762,33 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     });
   }, [activeRun?.messages, activeRun?.followUps, activeRun?.requirement]);
 
+  function disarmDemoPreset() {
+    armedDemoIdRef.current = null;
+    setArmedDemoId(null);
+  }
+
+  function armDemoPreset(scenarioId) {
+    const scenario = DEMO_SCENARIOS.find((item) => item.id === scenarioId);
+    if (!scenario) return;
+    draftRevisionRef.current += 1;
+    setRequirement(scenario.requirement);
+    setSelectedStarter("");
+    setLoadError("");
+    armedDemoIdRef.current = scenario.id;
+    setArmedDemoId(scenario.id);
+    setActiveSection("runs");
+    window.requestAnimationFrame(() => requirementRef.current?.focus());
+  }
+
   async function submitRun(event) {
     event.preventDefault();
     if (modeRef.current !== "live") return;
+    if (armedDemoIdRef.current) {
+      const scenarioId = armedDemoIdRef.current;
+      disarmDemoPreset();
+      enterDemo(scenarioId, { autoplay: true, autoAdvanceGates: true });
+      return;
+    }
     const generation = runGenerationRef.current;
     if (submittingRef.current || submitting || !requirement.trim()) return;
     const operationId = ++operationCounterRef.current;
@@ -927,6 +955,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   function selectRun(run) {
+    disarmDemoPreset();
     if (modeRef.current === "live" && run.id === activeRunRef.current?.id) return;
     liveSelectionRevisionRef.current += 1;
     userSelectedLiveTaskRef.current = true;
@@ -952,6 +981,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   function startNewRun() {
+    disarmDemoPreset();
     liveSelectionRevisionRef.current += 1;
     userSelectedLiveTaskRef.current = true;
     pendingCreatedTaskIdRef.current = null;
@@ -987,6 +1017,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     { title: "统计排除归档", requirement: "汇总统计默认排除已归档任务，并单独返回归档计数" },
   ];
   const demoPresets = DEMO_SCENARIOS.map((scenario) => ({ id: scenario.id, label: scenario.title }));
+  const armedDemoScenario = DEMO_SCENARIOS.find((scenario) => scenario.id === armedDemoId);
 
   const stages = ["探索", "计划", "修改", "验证"];
   const terminalFailure = TERMINAL_FAILURES.has(activeRun?.status);
@@ -1014,7 +1045,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     .filter((target) => target && (target.path || target.targetPath || target.targetRepoPath || target.repoPath || target.id))
     .filter((target) => !target.builtIn && target.id !== "patchboard" && target.path !== "builtin:patchboard");
 
-  function enterDemo(scenarioId) {
+  function enterDemo(scenarioId, options = {}) {
     if (!userSelectedLiveTaskRef.current && !activeRunRef.current?.id) deferredInitialLiveSelectionRef.current = true;
     modeRef.current = "demo";
     setMode("demo");
@@ -1035,7 +1066,13 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     elapsedTimerRef.current = null;
     composerVoice.abort?.();
     followupVoice.abort?.();
-    demoPlayback.startScenario(scenarioId);
+    disarmDemoPreset();
+    demoPlayback.startScenario(scenarioId, options);
+  }
+
+  function handleRailDemoClick(scenarioId) {
+    if (modeRef.current === "live" && !activeRunRef.current) armDemoPreset(scenarioId);
+    else enterDemo(scenarioId, { autoplay: true, autoAdvanceGates: true });
   }
 
   function exitDemo() {
@@ -1171,7 +1208,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         <div className={`coding-workbench-grid${mode === "live" && activeRun && diffDrawerOpen ? " coding-workbench-grid--with-diff" : ""}`}>
           <aside className="workbench-left-rail" aria-label="任务历史">
             <button className="new-run-button" type="button" onClick={startNewRun}>+ 新建任务</button>
-            <div className="rail-demo-group" aria-label="评委演示"><strong>评委演示</strong>{demoPresets.map((preset) => <button type="button" key={preset.id} className={mode === "demo" && demoPlayback.scenario?.id === preset.id ? "active" : ""} aria-pressed={mode === "demo" && demoPlayback.scenario?.id === preset.id} onClick={() => enterDemo(preset.id)}>{preset.label}</button>)}</div>
+            <div className="rail-demo-group" aria-label="评委演示"><strong>评委演示</strong>{demoPresets.map((preset) => <button type="button" key={preset.id} className={mode === "demo" && demoPlayback.scenario?.id === preset.id ? "active" : ""} aria-pressed={mode === "demo" && demoPlayback.scenario?.id === preset.id} onClick={() => handleRailDemoClick(preset.id)}>{preset.label}</button>)}</div>
             <div className="run-history-heading">历史任务</div>
             {runs.length === 0 ? (
               <p className="rail-empty">暂无历史任务</p>
@@ -1377,7 +1414,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                     id="autonomous-requirement"
                     aria-label="Autonomous requirement"
                     value={requirement}
-                    onChange={(event) => { draftRevisionRef.current += 1; setRequirement(event.target.value); setSelectedStarter(""); }}
+                    onChange={(event) => { draftRevisionRef.current += 1; setRequirement(event.target.value); setSelectedStarter(""); disarmDemoPreset(); }}
                     onKeyDown={(event) => {
                       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                         event.preventDefault();
@@ -1404,17 +1441,18 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
                     </div>
                   )}
+                  {armedDemoScenario && <div className="armed-demo-banner" role="status"><span>已载入「{armedDemoScenario.title}」成功录像 · 点击「模拟执行」离线回放完整时间线，不耗 API 额度</span><button type="button" onClick={disarmDemoPreset}>切回真实执行</button></div>}
                   <div className="composer-footer">
                     <button className="settings-toggle" type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}><SettingsSlidersIcon size={16} />运行设置 <span className="target-chip" aria-hidden="true">{selectedTargetMode === "custom" ? (targetPath.split(/[\\/]/).filter(Boolean).pop() || "自定义") : "Patchboard"}</span><span aria-hidden="true">{settingsOpen ? "⌃" : "⌄"}</span></button>
-                    <div className="composer-submit-tools"><VoiceInputButton voice={composerVoice} /><kbd>⌘↵</kbd><button className="button button-primary run-start-button" type="submit" disabled={submitting || !requirement.trim()}>{submitting ? "正在启动…" : "开始执行"}<ArrowUpIcon size={16} /></button></div>
+                    <div className="composer-submit-tools"><VoiceInputButton voice={composerVoice} /><kbd>⌘↵</kbd><button className={`button button-primary run-start-button${armedDemoScenario ? " run-start-button--demo" : ""}`} type="submit" disabled={submitting || !requirement.trim()}>{armedDemoScenario ? <><span aria-hidden="true">▶</span>模拟执行</> : <>{submitting ? "正在启动…" : "开始执行"}<ArrowUpIcon size={16} /></>}</button></div>
                   </div>
                   {composerVoice.error && <div className="voice-error" role="status"><span>{composerVoice.error}</span><button type="button" aria-label="关闭语音提示" onClick={composerVoice.clearError}>×</button></div>}
                 </form>
-                <section className="demo-preset-strip" aria-label="评委演示预设"><header><strong>评委演示（离线预制，不耗额度）</strong><span>三段可交互预设回放</span></header><div>{demoPresets.map((preset) => <button className="demo-preset-button" type="button" key={preset.id} onClick={() => enterDemo(preset.id)}>{preset.label}{preset.id === "demo-bugfix" ? <small>（搜索忽略大小写）</small> : preset.id === "demo-cross-stack" ? <small>（新增优先级 + 自动修复）</small> : <small>（范围约定 + 二轮追问）</small>}</button>)}</div></section>
+                <section className="demo-preset-strip" aria-label="评委演示预设"><header><strong>评委演示（离线预制，不耗额度）</strong><span>{armedDemoId ? "已载入输入框，再点「模拟执行」离线播录像" : "点击载入输入框，再点「模拟执行」离线播录像"}</span></header><div>{demoPresets.map((preset) => <button className={`demo-preset-button${armedDemoId === preset.id ? " is-armed" : ""}`} type="button" key={preset.id} aria-pressed={armedDemoId === preset.id} onClick={() => armDemoPreset(preset.id)}>{preset.label}{armedDemoId === preset.id && <small className="demo-armed-pill">已载入</small>}{preset.id === "demo-bugfix" ? <small>（搜索忽略大小写）</small> : preset.id === "demo-cross-stack" ? <small>（新增优先级 + 自动修复）</small> : <small>（范围约定 + 二轮追问）</small>}</button>)}</div></section>
                 {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
                 <div className="starter-examples" aria-label="任务示例">
                   {starterExamples.map((example) => (
-                    <button key={example.title} type="button" aria-label={example.title} className={selectedStarter === example.title ? "selected" : ""} onClick={() => { draftRevisionRef.current += 1; setRequirement(example.requirement); setSelectedStarter(example.title); requirementRef.current?.focus(); }}>
+                    <button key={example.title} type="button" aria-label={example.title} className={selectedStarter === example.title ? "selected" : ""} onClick={() => { disarmDemoPreset(); draftRevisionRef.current += 1; setRequirement(example.requirement); setSelectedStarter(example.title); requirementRef.current?.focus(); }}>
                       <span className="starter-icon">{[<SearchIcon key="search" />, <FlagIcon key="flag" />, <ListSortIcon key="sort" />, <ArchiveStatsIcon key="archive" />][starterExamples.indexOf(example)]}</span><span className="starter-copy"><strong>{example.title}</strong><span>{example.requirement}</span></span><ArrowRightIcon className="starter-arrow" size={16} />
                     </button>
                   ))}
