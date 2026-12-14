@@ -241,6 +241,11 @@ async function runBoundedAgentLoop({
         errorCode: result?.error?.code || result?.errorCode || null,
         phase,
         durationMs,
+        ...((name === "read_file" || name === "edit_file" || name === "create_file") && cleanRelativePath(result?.relativePath || (parsed.ok ? parsed.args?.relativePath : null))
+          ? { relativePath: cleanRelativePath(result?.relativePath || parsed.args?.relativePath) } : {}),
+        ...(name === "search_code" && typeof parsed.args?.query === "string" ? { query: parsed.args.query.slice(0, 120) } : {}),
+        ...((name === "edit_file" || name === "create_file") && Number.isFinite(result?.linesBefore) ? { linesBefore: result.linesBefore } : {}),
+        ...((name === "edit_file" || name === "create_file") && Number.isFinite(result?.linesAfter) ? { linesAfter: result.linesAfter } : {}),
       });
       messages.push(encodeToolResultMessage({ toolCallId, name, result }));
       if (successfulFinishChecklist) {
@@ -276,6 +281,13 @@ async function runBoundedAgentLoop({
     }
     for (const directive of pendingDirectives) appendDirective(messages, directive);
   }
+}
+
+function cleanRelativePath(value) {
+  if (typeof value !== "string" || !value || value.includes("\0") || value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value)) return null;
+  const parts = value.replace(/\\/g, "/").split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+  return parts.join("/").slice(0, 500);
 }
 
 function parseArguments(value) {

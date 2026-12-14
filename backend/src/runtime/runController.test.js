@@ -2,6 +2,7 @@ const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const { TaskStore } = require("./taskStore");
 const { createEventStore } = require("./eventStore");
 const { createRunStore } = require("./runStore");
@@ -12,6 +13,7 @@ const { resolveTarget } = require("../ai/workspace/targetResolver");
 const { resolveVerificationProfiles } = require("../ai/verification/verificationProfiles");
 const { runBoundedAgentLoop } = require("../ai/orchestration/agentLoop");
 const { createRunBudget } = require("../ai/orchestration/runBudget");
+const { createWorkspaceManager } = require("../ai/workspace/workspaceManager");
 
 function deferred() {
   let resolve;
@@ -23,12 +25,12 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createHarness({ executeRun, agentMode = "legacy" } = {}) {
+function createHarness({ executeRun, agentMode = "legacy", verifyWorkspace } = {}) {
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "durable-run-controller-"));
   const runsDir = path.join(projectRoot, ".ai-runs");
   const eventStore = createEventStore({ runsDir });
   const runStore = createRunStore({ runsDir, eventStore });
-  const runController = createRunController({ projectRoot, runsDir, eventStore, runStore, executeRun });
+  const runController = createRunController({ projectRoot, runsDir, eventStore, runStore, executeRun, verifyWorkspace });
   const taskStore = new TaskStore(projectRoot);
   const router = createAiRouter({
     config: {
@@ -592,7 +594,7 @@ describe("durable run runtime", () => {
   test("continueRun records a follow-up, clears delivery approval, and rejects ineligible requests", async () => {
     const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), "durable-followup-workspace-"));
     let executions = 0;
-    const harness = createHarness({ executeRun: async (context) => {
+    const harness = createHarness({ verifyWorkspace: () => true, executeRun: async (context) => {
       executions += 1;
       if (executions === 1) {
         context.emit("workspace.ready", { workspace: { workspacePath, baseCommit: "base" } });
@@ -601,11 +603,13 @@ describe("durable run runtime", () => {
       } else {
         expect(context.request.followupInstruction).toBe("Add a regression test");
         expect(context.request.existingWorkspace.workspacePath).toBe(workspacePath);
+        expect(context.request.writablePrefixes).toEqual(["src"]);
         context.emit("run.verified", { summary: "Follow-up verified", patchHash: "new-hash" });
       }
     } });
     try {
-      const run = harness.runController.startRun({ requirement: "Improve behavior", requireDeliveryApproval: false });
+      const run = harness.runController.startRun({ requirement: "Improve behavior", requireDeliveryApproval: false, writablePrefixes: ["src"] });
+      expect(run.writablePrefixes).toEqual(["src"]);
       await harness.runController.waitForIdle(run.id);
       harness.runController.approveRun(run.id, { gate: "delivery", expectedPatchHash: "old-hash" });
       expect(harness.runController.getRun(run.id).approvals.delivery.patchHash).toBe("old-hash");
@@ -660,5 +664,122 @@ describe("durable run runtime", () => {
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });
     }
+  });
+
+  test("rejects delayed delivery decisions from a prior review even for an identical patch", async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), "review-generation-workspace-"));
+    let execution = 0;
+    const harness = createHarness({ verifyWorkspace: () => true, executeRun: async (context) => {
+      execution += 1;
+      if (execution === 1) context.emit("workspace.ready", { workspace: { workspacePath, baseCommit: "base" } });
+      context.emit("patch.updated", { patchHash: "same-patch" });
+      context.emit("run.verified", { summary: "same patch", patchSummary: { patchHash: "same-patch" } });
+      await context.waitForApproval("delivery", { patchHash: "same-patch" });
+    } });
+    try {
+      const run = harness.runController.startRun({ requirement: "Review changes", requirePlanApproval: false });
+      await waitForEvent(harness.eventStore, run.id, "approval.requested");
+      expect(harness.runController.getRun(run.id).pendingGate.reviewGeneration).toBe(1);
+      harness.runController.approveRun(run.id, { gate: "delivery", expectedPatchHash: "same-patch", reviewGeneration: 1 });
+      await harness.runController.waitForIdle(run.id);
+
+      let resolveNext;
+      const nextGate = new Promise((resolve) => { resolveNext = resolve; });
+      const unsubscribe = harness.eventStore.subscribe(run.id, (event) => {
+        if (event.type === "approval.requested" && event.payload.reviewGeneration === 2) { unsubscribe(); resolveNext(); }
+      });
+      harness.runController.continueRun(run.id, { instruction: "Review it again" });
+      await nextGate;
+      expect(harness.runController.getRun(run.id).pendingGate.reviewGeneration).toBe(2);
+      expect(() => harness.runController.approveRun(run.id, { gate: "delivery", decision: "reject", expectedPatchHash: "same-patch", reviewGeneration: 1 }))
+        .toThrow(expect.objectContaining({ code: "STALE_REVIEW_GENERATION", statusCode: 409 }));
+      expect(harness.runController.getRun(run.id).pendingGate.reviewGeneration).toBe(2);
+      harness.runController.approveRun(run.id, { gate: "delivery", expectedPatchHash: "same-patch", reviewGeneration: 2 });
+      await harness.runController.waitForIdle(run.id);
+    } finally { cleanup(harness); fs.rmSync(workspacePath, { recursive: true, force: true }); }
+  });
+
+  test("keeps a parked delivery gate when follow-up persistence fails", async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), "followup-persist-workspace-"));
+    const harness = createHarness({ verifyWorkspace: () => true, executeRun: async (context) => {
+      context.emit("workspace.ready", { workspace: { workspacePath, baseCommit: "base" } });
+      context.emit("run.verified", { summary: "verified", patchSummary: { patchHash: "patch" } });
+      await context.waitForApproval("delivery", { patchHash: "patch" });
+    } });
+    try {
+      const run = harness.runController.startRun({ requirement: "Keep the gate", writablePrefixes: null });
+      await waitForEvent(harness.eventStore, run.id, "approval.requested");
+      const append = harness.eventStore.append.bind(harness.eventStore);
+      harness.eventStore.append = (id, type, payload) => { if (type === "run.followup") throw new Error("disk unavailable"); return append(id, type, payload); };
+      expect(() => harness.runController.continueRun(run.id, { instruction: "Continue" })).toThrow("disk unavailable");
+      expect(harness.runController.getRun(run.id).pendingGate.gate).toBe("delivery");
+      harness.eventStore.append = append;
+      expect(harness.runController.approveRun(run.id, { gate: "delivery", expectedPatchHash: "patch" }).idempotent).toBe(false);
+      await harness.runController.waitForIdle(run.id);
+    } finally { cleanup(harness); fs.rmSync(workspacePath, { recursive: true, force: true }); }
+  });
+
+  test("rejects redirected workspace ownership before superseding its parked gate", async () => {
+    const harness = createHarness();
+    const source = path.join(harness.projectRoot, "source");
+    fs.mkdirSync(source);
+    execFileSync("git", ["init", "-q"], { cwd: source });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base"], { cwd: source });
+    const manager = createWorkspaceManager({ projectRoot: harness.projectRoot });
+    harness.runController = createRunController({
+      projectRoot: harness.projectRoot, runsDir: harness.runsDir, eventStore: harness.eventStore, runStore: harness.runStore,
+      verifyWorkspace: manager.verifyWorkspaceOwnership,
+      executeRun: async (context) => {
+        const workspace = await manager.prepareWorkspace({ runId: context.runId, target: { kind: "external_repo", repoPath: source, targetId: "external" } });
+        context.emit("workspace.ready", { workspace, writablePrefixes: ["src"], targetKind: "external_repo" });
+        context.emit("run.verified", { summary: "verified", patchSummary: { patchHash: "patch" } });
+        await context.waitForApproval("delivery", { patchHash: "patch" });
+      },
+    });
+    try {
+      const run = harness.runController.startRun({ requirement: "Review a workspace", writablePrefixes: ["src"] });
+      await waitForEvent(harness.eventStore, run.id, "approval.requested");
+      const workspace = harness.runController.getRun(run.id).workspace;
+      const moved = `${workspace.workspacePath}-moved`;
+      fs.renameSync(workspace.workspacePath, moved);
+      fs.symlinkSync(moved, workspace.workspacePath, "dir");
+      expect(() => harness.runController.continueRun(run.id, { instruction: "Continue safely" }))
+        .toThrow(expect.objectContaining({ statusCode: 409, code: "WORKSPACE_UNAVAILABLE" }));
+      expect(harness.runController.getRun(run.id).pendingGate.gate).toBe("delivery");
+      expect(harness.runController.getRun(run.id).reviewGeneration).toBe(1);
+    } finally { harness.runController.cancelRun(harness.runController.listRuns()[0]?.id); cleanup(harness); }
+  });
+
+  test("restores persisted writable prefixes after a controller restart", async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "restart-scope-run-"));
+    const runsDir = path.join(projectRoot, ".ai-runs");
+    const eventStore = createEventStore({ runsDir });
+    const runStore = createRunStore({ runsDir, eventStore });
+    const workspaceManager = createWorkspaceManager({ projectRoot });
+    const source = path.join(projectRoot, "source");
+    fs.mkdirSync(source);
+    execFileSync("git", ["init", "-q"], { cwd: source });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base"], { cwd: source });
+    let restoredPrefixes;
+    const first = createRunController({ projectRoot, runsDir, eventStore, runStore, verifyWorkspace: workspaceManager.verifyWorkspaceOwnership,
+      executeRun: async (context) => {
+        const workspace = await workspaceManager.prepareWorkspace({ runId: context.runId, target: { kind: "external_repo", repoPath: source, targetId: "external" } });
+        context.emit("workspace.ready", { workspace, targetKind: "external_repo", writablePrefixes: ["src"] });
+        context.emit("run.verified", { summary: "first pass", patchSummary: { patchHash: "unchanged" } });
+      },
+    });
+    try {
+      const run = first.startRun({ requirement: "Edit source files", writablePrefixes: [" src "] });
+      await first.waitForIdle(run.id);
+      const restarted = createRunController({ projectRoot, runsDir, eventStore, runStore,
+        executeRun: async (context) => { restoredPrefixes = context.request.writablePrefixes; context.emit("run.verified", { summary: "continued" }); },
+      });
+      const replayed = restarted.getRun(run.id);
+      expect(replayed.writablePrefixes).toEqual(["src"]);
+      restarted.continueRun(run.id, { instruction: "Continue within scope" });
+      await restarted.waitForIdle(run.id);
+      expect(restoredPrefixes).toEqual(["src"]);
+      expect(restarted.getRun(run.id).targetKind).toBe("external_repo");
+    } finally { fs.rmSync(projectRoot, { recursive: true, force: true }); }
   });
 });

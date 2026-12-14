@@ -49,6 +49,8 @@ function reduceEvent(current, event, payload) {
         requireDeliveryApproval: payload.requireDeliveryApproval !== false,
         targetId: payload.targetId || null,
         ...(payload.targetKind ? { targetKind: payload.targetKind } : {}),
+        ...(Object.hasOwn(payload, "writablePrefixes") ? { writablePrefixes: payload.writablePrefixes } : {}),
+        reviewGeneration: number(payload.reviewGeneration, 1),
         usage: emptyUsage(),
         artifacts: [],
         approvals: {},
@@ -61,7 +63,9 @@ function reduceEvent(current, event, payload) {
         ...(payload.parentRunId ? { parentRunId: payload.parentRunId } : {}),
       };
     case "workspace.ready":
-      return current ? { ...current, workspace: payload.workspace || payload, status: "running" } : current;
+      return current ? { ...current, workspace: payload.workspace || payload, status: "running",
+        ...(Object.hasOwn(payload, "writablePrefixes") ? { writablePrefixes: payload.writablePrefixes } : {}),
+        ...(payload.targetKind ? { targetKind: payload.targetKind } : {}) } : current;
     case "run.followup": {
       if (!current) return current;
       const approvals = { ...current.approvals };
@@ -72,6 +76,7 @@ function reduceEvent(current, event, payload) {
         followUps: [...(current.followUps || []), { seq: event.seq, instruction, timestamp }],
         messages: [...(current.messages || []), { role: "user", text: instruction, timestamp, seq: event.seq }],
         status: "running",
+        reviewGeneration: number(current.reviewGeneration, 1) + 1,
         pendingGate: null,
         error: null,
         approvals,
@@ -86,7 +91,8 @@ function reduceEvent(current, event, payload) {
       const gate = payload.gate;
       return {
         ...current,
-        pendingGate: { gate, requestedAt: timestamp, patchHash: payload.patchHash || null },
+        pendingGate: { gate, requestedAt: timestamp, patchHash: payload.patchHash || null,
+          ...(gate === "delivery" ? { reviewGeneration: number(payload.reviewGeneration, current.reviewGeneration || 1) } : {}) },
         status: gate === "delivery" ? "awaiting_delivery_approval" : "awaiting_plan_approval",
       };
     }
@@ -98,6 +104,7 @@ function reduceEvent(current, event, payload) {
         decision: payload.decision || "approve",
         approvedAt: timestamp,
         patchHash: payload.patchHash || current.pendingGate?.patchHash || null,
+        ...(gate === "delivery" ? { reviewGeneration: number(payload.reviewGeneration, current.pendingGate?.reviewGeneration || current.reviewGeneration || 1) } : {}),
         ...(payload.editedPlan !== undefined ? { editedPlan: payload.editedPlan } : {}),
       };
       return {
@@ -323,6 +330,10 @@ function compactToolSummary(type, tool, identity, payload, timestamp, previous =
   if (completedAt !== undefined) entry.completedAt = completedAt;
   if (payload.summary) entry.summary = String(payload.summary).slice(0, 240);
   if (payload.status) entry.resultStatus = payload.status;
+  if (typeof payload.relativePath === "string") entry.relativePath = payload.relativePath.slice(0, 500);
+  if (typeof payload.query === "string") entry.query = payload.query.slice(0, 120);
+  if (Number.isFinite(payload.linesBefore)) entry.linesBefore = payload.linesBefore;
+  if (Number.isFinite(payload.linesAfter)) entry.linesAfter = payload.linesAfter;
   return entry;
 }
 

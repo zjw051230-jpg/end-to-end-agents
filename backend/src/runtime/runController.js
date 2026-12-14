@@ -4,6 +4,7 @@ const path = require("node:path");
 const { createEventStore } = require("./eventStore");
 const { createRunStore } = require("./runStore");
 const { TERMINAL_STATUSES } = require("./runReducer");
+const { createWorkspaceManager } = require("../ai/workspace/workspaceManager");
 
 const COMMIT_ELIGIBLE_STATUSES = Object.freeze(["verified", "awaiting_delivery_approval"]);
 
@@ -12,6 +13,7 @@ function createRunController({
   runsDir = path.join(projectRoot, ".ai-runs"),
   eventStore = createEventStore({ runsDir }),
   runStore = createRunStore({ runsDir, eventStore }),
+  verifyWorkspace,
   executeRun = async (context) => {
     context.emit("run.stalled", {
       error: {
@@ -26,6 +28,7 @@ function createRunController({
   const activeRuns = new Set();
   const completions = new Map();
   const cancellationEvents = new Set();
+  const ownershipVerifier = verifyWorkspace || createWorkspaceManager({ projectRoot }).verifyWorkspaceOwnership;
 
   function appendAndReduce(runId, type, payload = {}) {
     eventStore.append(runId, type, payload);
@@ -59,16 +62,20 @@ function createRunController({
       metadata,
       ...requestOptions,
     };
+    const durableWritablePrefixes = request.writablePrefixes == null ? null
+      : Array.isArray(request.writablePrefixes) ? request.writablePrefixes.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()) : [];
     const createdPayload = {
       requirement: request.requirement,
       taskMode,
       requirePlanApproval,
       requireDeliveryApproval,
+      reviewGeneration: 1,
+      writablePrefixes: durableWritablePrefixes,
       targetId: metadata?.targetId || (typeof targetPath === "string" ? targetPath : null),
       ...(Object.hasOwn(arguments[0] || {}, "targetPath") ? { targetPath } : {}),
       ...(Object.hasOwn(arguments[0] || {}, "targetKind") ? { targetKind } : {}),
       request: { requirement: request.requirement, targetPath: request.targetPath, targetKind: request.targetKind, requirePlanApproval, requireDeliveryApproval },
-      metadata: { ...(metadata || {}), requestSettings: { targetPath, targetKind, requirePlanApproval, requireDeliveryApproval } },
+      metadata: { ...(metadata || {}), requestSettings: { targetPath, targetKind, requirePlanApproval, requireDeliveryApproval, writablePrefixes: durableWritablePrefixes } },
       ...(parentRunId ? { parentRunId } : {}),
     };
 
@@ -115,13 +122,21 @@ function createRunController({
       throw httpError(409, "Run workspace is unavailable", "WORKSPACE_UNAVAILABLE");
     }
 
+    if (snapshot.writablePrefixes === undefined) {
+      throw httpError(409, "Run write scope provenance is unavailable", "WORKSPACE_UNAVAILABLE");
+    }
+    try { ownershipVerifier({ runId, workspace: snapshot.workspace }); }
+    catch { throw httpError(409, "Run workspace ownership is invalid", "WORKSPACE_UNAVAILABLE"); }
+
+    // Persist the accepted turn before retiring a parked delivery waiter.
+    const updatedSnapshot = appendAndReduce(runId, "run.followup", { instruction: trimmed });
+
     const pending = pendingApprovals.get(runId);
     if (pending?.gate === "delivery") {
       pendingApprovals.delete(runId);
       pending.deferred.resolve({ decision: "superseded" });
     }
 
-    const updatedSnapshot = appendAndReduce(runId, "run.followup", { instruction: trimmed });
     const controller = new AbortController();
     controllers.set(runId, controller);
     activeRuns.add(runId);
@@ -129,6 +144,7 @@ function createRunController({
       requirement: snapshot.requirement,
       targetPath: snapshot.targetPath,
       targetKind: snapshot.targetKind,
+      writablePrefixes: snapshot.writablePrefixes,
       requirePlanApproval: snapshot.requirePlanApproval,
       requireDeliveryApproval: snapshot.requireDeliveryApproval,
       taskMode: snapshot.taskMode,
@@ -197,7 +213,8 @@ function createRunController({
       pendingApprovals.set(runId, { gate, deferred });
       signal.addEventListener("abort", abortListener, { once: true });
       try {
-        emit("approval.requested", { gate, patchHash: patchHash || null, summary });
+        emit("approval.requested", { gate, patchHash: patchHash || null, summary,
+          ...(gate === "delivery" ? { reviewGeneration: snapshot.reviewGeneration || 1 } : {}) });
         return await deferred.promise;
       } finally {
         signal.removeEventListener("abort", abortListener);
@@ -221,6 +238,7 @@ function createRunController({
     decision = "approve",
     editedPlan,
     expectedPatchHash,
+    reviewGeneration,
     reason,
   } = {}) {
     const snapshot = runStore.get(runId);
@@ -240,8 +258,14 @@ function createRunController({
     }
 
     const previousApproval = snapshot.approvals?.[gate];
+    const activeGeneration = Number(snapshot.reviewGeneration || 1);
+    if (gate === "delivery" && reviewGeneration !== undefined && Number(reviewGeneration) !== activeGeneration) {
+      throw httpError(409, "The delivery review has been superseded", "STALE_REVIEW_GENERATION");
+    }
     if (previousApproval && snapshot.pendingGate?.gate !== gate
-      && (expectedPatchHash === undefined || previousApproval.patchHash === expectedPatchHash)) {
+      && (expectedPatchHash === undefined || previousApproval.patchHash === expectedPatchHash)
+      && (gate !== "delivery" || (Number(previousApproval.reviewGeneration || 1) === activeGeneration
+        && (reviewGeneration === undefined || Number(previousApproval.reviewGeneration || 1) === Number(reviewGeneration))))) {
       return { run: snapshot, idempotent: true, status: "already_approved" };
     }
     if (snapshot.pendingGate?.gate !== gate && !onDemandDeliveryApproval) {
@@ -259,6 +283,7 @@ function createRunController({
       gate,
       decision,
       ...(expectedPatchHash ? { patchHash: expectedPatchHash } : {}),
+      ...(gate === "delivery" ? { reviewGeneration: activeGeneration } : {}),
       ...(editedPlan !== undefined ? { editedPlan } : {}),
       ...(reason ? { reason } : {}),
     };
@@ -275,6 +300,7 @@ function createRunController({
         editedPlan,
         reason,
         patchHash: expectedPatchHash || snapshot.pendingGate?.patchHash || null,
+        ...(gate === "delivery" ? { reviewGeneration: activeGeneration } : {}),
       });
     }
     return { run: runStore.get(runId), idempotent: false };

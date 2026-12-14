@@ -102,12 +102,19 @@ function renderFileLine(file) {
 function loadWorkspaceInstructions({ workspaceRoot, policy, maxChars = 2000 } = {}) {
   if (!workspaceRoot) throw new TypeError("workspaceRoot is required");
   if (!Number.isInteger(maxChars) || maxChars < 0) throw new TypeError("maxChars must be a non-negative integer");
+  const maxBytes = Math.min(65536, maxChars * 4 + 1024);
   for (const relativePath of ["AGENTS.md", "CLAUDE.md"]) {
+    let descriptor;
     try {
       const checked = assertPathInWorkspace({ workspaceRoot, relativePath, mode: "read", policy });
-      const text = fs.readFileSync(checked.absolutePath, "utf8").trim();
+      descriptor = fs.openSync(checked.absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+      if (!fs.fstatSync(descriptor).isFile()) continue;
+      const buffer = Buffer.alloc(maxBytes);
+      const bytesRead = fs.readSync(descriptor, buffer, 0, maxBytes, 0);
+      const text = buffer.subarray(0, bytesRead).toString("utf8").trim();
       if (text) return { path: relativePath, text: text.length > maxChars ? text.slice(0, maxChars).trimEnd() : text, truncated: text.length > maxChars };
     } catch { /* Missing, unreadable, or forbidden instruction files are ignored. */ }
+    finally { if (descriptor !== undefined) { try { fs.closeSync(descriptor); } catch { /* best effort */ } } }
   }
   return null;
 }

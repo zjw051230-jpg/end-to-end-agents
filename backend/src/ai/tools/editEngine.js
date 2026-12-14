@@ -2,6 +2,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { spawnSync } = require("node:child_process");
 const { assertPathInWorkspace } = require("../workspace/workspacePolicy");
 
 function computeContentHash(content) {
@@ -62,55 +63,87 @@ function lineForOffset(content, offset) {
 }
 
 function numberedExcerpt(content, startLine = 1, maxLines = 30, maxChars = 1400) {
-  const lines = content.split(/\r?\n/);
-  const start = Math.max(1, Math.min(startLine, lines.length || 1));
-  const first = Math.max(1, Math.min(lines.length - maxLines + 1, start - Math.floor(maxLines / 2)));
-  const out = [];
-  let size = 0;
-  for (let index = first - 1; index < Math.min(lines.length, first - 1 + maxLines); index += 1) {
-    const separator = out.length ? 1 : 0;
-    const available = maxChars - size - separator;
-    if (available <= 0) break;
-    const row = `${index + 1}: ${lines[index]}`.slice(0, available);
-    out.push(row); size += row.length + separator;
+  const lines = content.slice(0, 1024 * 1024).split(/\r?\n/);
+  const center = Math.max(0, Math.min(lines.length - 1, startLine - 1));
+  const selected = [center];
+  const rowText = (index) => `${index + 1}: ${lines[index]}`;
+  let used = Math.min(maxChars, rowText(center).length);
+  for (let distance = 1; selected.length < maxLines && distance < lines.length; distance += 1) {
+    for (const index of [center - distance, center + distance]) {
+      if (index < 0 || index >= lines.length) continue;
+      const cost = Math.min(maxChars, rowText(index).length) + 1;
+      if (used + cost > maxChars) continue;
+      selected.push(index); used += cost;
+      if (selected.length >= maxLines) break;
+    }
+    if (center - distance < 0 && center + distance >= lines.length) break;
   }
-  return out.join("\n");
+  const rendered = new Map();
+  const centerRow = rowText(center).slice(0, maxChars);
+  rendered.set(center, centerRow);
+  let remaining = maxChars - centerRow.length;
+  for (const index of selected.filter((value) => value !== center).sort((a, b) => Math.abs(a - center) - Math.abs(b - center))) {
+    if (remaining <= 1) break;
+    const row = rowText(index).slice(0, remaining - 1);
+    rendered.set(index, row);
+    remaining -= row.length + 1;
+  }
+  return [...rendered.keys()].sort((a, b) => a - b).map((index) => rendered.get(index)).join("\n");
 }
 
-function closestMatch(content, target) {
-  const lines = content.split(/\r?\n/);
-  const tokens = [...new Set(target.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+function closestMatch(content, target, bounds = {}) {
+  const tokens = [...new Set(target.slice(0, 4000).split(/\r?\n/).map((line) => line.trim()).filter(Boolean))].slice(0, 32);
+  const rawLines = content.slice(0, 1024 * 1024).split(/\r?\n/);
+  const desired = Number.isInteger(bounds.startLine) ? bounds.startLine : 1;
+  const first = Math.max(0, Math.min(rawLines.length - 5000, desired - 1 - 2500));
+  const lines = rawLines.slice(first, first + 5000);
   let bestStart = 1;
   let bestScore = -1;
   const windowSize = Math.max(1, Math.min(30, tokens.length || 5));
-  for (let start = 0; start < lines.length; start += 1) {
-    const window = lines.slice(start, start + windowSize).join("\n").toLowerCase();
+  const firstScan = Number.isInteger(bounds.startLine) ? Math.max(0, bounds.startLine - first - 1) : 0;
+  const lastScan = Number.isInteger(bounds.endLine) ? Math.min(lines.length, bounds.endLine - first) : lines.length;
+  for (let start = firstScan; start < Math.max(firstScan + 1, lastScan); start += 1) {
+    const window = lines.slice(start, start + windowSize).join("\n").slice(0, 12000).toLowerCase();
     let score = 0;
     for (const token of tokens) {
       const normalized = token.toLowerCase();
       if (window.includes(normalized)) score += Math.max(1, normalized.length);
       else for (const word of normalized.split(/\s+/).filter((part) => part.length > 3)) if (window.includes(word)) score += Math.min(word.length, 8) * 0.2;
     }
-    if (score > bestScore) { bestScore = score; bestStart = start + 1; }
+    if (score > bestScore) { bestScore = score; bestStart = start + first + 1; }
   }
-  return { startLine: bestStart, endLine: Math.min(lines.length, bestStart + windowSize - 1), excerpt: numberedExcerpt(content, bestStart, 30, 1400) };
+  return { startLine: bestStart, endLine: bestStart + windowSize - 1, excerpt: numberedExcerpt(content, bestStart, 30, 1400) };
 }
 
-function syntaxFailure(relativePath, content, currentHash) {
+function nearestModuleType(workspaceRoot, relativePath) {
+  const root = path.resolve(workspaceRoot);
+  let directory = path.dirname(path.resolve(root, relativePath));
+  while (directory === root || directory.startsWith(`${root}${path.sep}`)) {
+    try { return JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8")).type === "module"; } catch { /* check parent */ }
+    if (directory === root) break;
+    directory = path.dirname(directory);
+  }
+  return false;
+}
+
+function syntaxFailure(workspaceRoot, relativePath, content, currentHash) {
   const extension = path.extname(relativePath).toLowerCase();
   if (extension === ".json") {
     try { JSON.parse(content); } catch (error) { return failed("SYNTAX_ERROR", `Edited JSON is invalid: ${error.message}`, { syntaxError: error.message, currentHash }); }
-  } else if (extension === ".js" || extension === ".cjs") {
-    try { new vm.Script(content, { filename: relativePath }); } catch (error) {
-      const esmSyntax = /(?:Cannot use import statement outside a module|Unexpected token ['"]?export|Cannot use export statement outside a module)/i.test(error.message)
-        && /(^|\n)\s*(?:import\s|export\s)/m.test(content);
-      if (!esmSyntax) {
-        const escapedPath = relativePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const stackLocation = error.stack?.match(new RegExp(`${escapedPath}:(\\d+)(?::\\d+)?`));
-        const line = Number(stackLocation?.[1]) || Number(error.message.match(/\((\d+):(\d+)\)/)?.[1]) || 1;
-        return failed("SYNTAX_ERROR", `Edited JavaScript has a syntax error: ${error.message}`, { syntaxError: error.message, line, currentHash });
+  } else if ([".js", ".cjs", ".mjs"].includes(extension)) {
+    const moduleGrammar = extension === ".mjs" || (extension === ".js" && nearestModuleType(workspaceRoot, relativePath));
+    let error;
+    if (moduleGrammar) {
+      const checked = spawnSync(process.execPath, ["--input-type=module", "--check"], { input: content, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 });
+      if (checked.error || checked.status !== 0) error = checked.error || new Error(checked.stderr || "Invalid JavaScript module syntax");
+    } else {
+      try { new vm.Script(content, { filename: relativePath }); } catch (caught) { error = caught; }
+      if (error && extension === ".js") {
+        const moduleCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], { input: content, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 });
+        if (!moduleCheck.error && moduleCheck.status === 0) error = null;
       }
     }
+    if (error) return failed("SYNTAX_ERROR", `Edited JavaScript has a syntax error: ${error.message}`, { syntaxError: error.message, line: Number(error.message.match(/:(\d+)(?::\d+)?/)?.[1]) || 1, currentHash });
   }
   return null;
 }
@@ -175,7 +208,7 @@ function editFile({ workspaceRoot, relativePath, expectedHash, edits, policy } =
     const result = findMatches(originalContent, edit.target, edit);
     if (result.invalid) return failed("INVALID_EDITS", "Edit line bounds must be positive 1-based lines with startLine no greater than endLine", { editIndex });
     if (result.matches.length === 0) {
-      return failed("NO_MATCH", `Edit ${editIndex} did not match any text`, { editIndex, currentHash: previousHash, closestMatch: closestMatch(originalContent, edit.target) });
+      return failed("NO_MATCH", `Edit ${editIndex} did not match any text`, { editIndex, currentHash: previousHash, closestMatch: closestMatch(originalContent, edit.target, edit) });
     }
     if (result.matches.length > 1) {
       return failed("AMBIGUOUS_MATCH", `Edit ${editIndex} matched ${result.matches.length} locations`, {
@@ -210,7 +243,7 @@ function editFile({ workspaceRoot, relativePath, expectedHash, edits, policy } =
       + updatedContent.slice(edit.end);
   }
 
-  const syntaxError = syntaxFailure(resolved.pathInfo.relativePath, updatedContent, previousHash);
+  const syntaxError = syntaxFailure(workspaceRoot, resolved.pathInfo.relativePath, updatedContent, previousHash);
   if (syntaxError) return syntaxError;
 
   try {
@@ -245,7 +278,7 @@ function createFile({ workspaceRoot, relativePath, content, policy } = {}) {
   if (resolved.error) return resolved.error;
   if (typeof content !== "string") return failed("INVALID_CONTENT", "File content must be a string");
 
-  const syntaxError = syntaxFailure(resolved.pathInfo.relativePath, content, null);
+  const syntaxError = syntaxFailure(workspaceRoot, resolved.pathInfo.relativePath, content, null);
   if (syntaxError) return syntaxError;
 
   const absolutePath = resolved.pathInfo.absolutePath;

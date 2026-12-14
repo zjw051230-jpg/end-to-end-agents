@@ -77,6 +77,34 @@ describe("typed file tools and tool runtime", () => {
     expect(editFile({ workspaceRoot, relativePath: "src/syntax.js", expectedHash: computeContentHash(esmOriginal), edits: [{ target: "return 1", replacement: "return 2" }], policy }).ok).toBe(true);
   });
 
+  test("parses ESM and CommonJS without executing code and validates newly created source", () => {
+    const esm = "await Promise.resolve(); export const url = import.meta.url;\n";
+    expect(createFile({ workspaceRoot, relativePath: "src/valid.mjs", content: esm, policy })).toMatchObject({ ok: true });
+    fs.writeFileSync(path.join(workspaceRoot, "package.json"), '{"type":"module"}');
+    expect(createFile({ workspaceRoot, relativePath: "src/valid.js", content: "await Promise.resolve(); export {};\n", policy }).ok).toBe(true);
+    expect(createFile({ workspaceRoot, relativePath: "src/bad.mjs", content: "export const = ;", policy })).toMatchObject({ ok: false, errorCode: "SYNTAX_ERROR" });
+    expect(createFile({ workspaceRoot, relativePath: "src/bad.cjs", content: "export const x = 1;", policy })).toMatchObject({ ok: false, errorCode: "SYNTAX_ERROR" });
+    expect(createFile({ workspaceRoot, relativePath: "src/bad.json", content: "{", policy })).toMatchObject({ ok: false, errorCode: "SYNTAX_ERROR" });
+    expect(createFile({ workspaceRoot, relativePath: "src/no-execution.mjs", content: "globalThis.__parseGuardExecuted = true;", policy }).ok).toBe(true);
+    expect(globalThis.__parseGuardExecuted).toBeUndefined();
+    delete globalThis.__parseGuardExecuted;
+  });
+
+  test("bounds no-match recovery and keeps the matched line visible ahead of long context", () => {
+    const rows = Array.from({ length: 12000 }, (_, index) => `line-${index + 1}`);
+    rows[4999] = "P".repeat(2400);
+    rows[5000] = "THE_MATCHED_CENTER_LINE";
+    const content = rows.join("\n");
+    fs.writeFileSync(path.join(workspaceRoot, "src/large.txt"), content);
+    const result = editFile({ workspaceRoot, relativePath: "src/large.txt", expectedHash: computeContentHash(content), edits: [
+      { target: "not-present-token", replacement: "x", startLine: 5001, endLine: 5001 },
+    ], policy });
+    expect(result.errorCode).toBe("NO_MATCH");
+    expect(result.closestMatch.startLine).toBe(5001);
+    expect(result.closestMatch.excerpt).toContain("5001: THE_MATCHED_CENTER_LINE");
+    expect(result.closestMatch.excerpt.length).toBeLessThanOrEqual(1400);
+  });
+
   test("replacement tokens stay literal and a failed edit batch makes no partial write", () => {
     fs.writeFileSync(path.join(workspaceRoot, "src/literal.txt"), "replace\nsecond\n");
     const literalPath = path.join(workspaceRoot, "src/literal.txt");

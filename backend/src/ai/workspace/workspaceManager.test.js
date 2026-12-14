@@ -380,4 +380,27 @@ describe("target resolution and isolated workspaces", () => {
     expect(() => manager.cleanupWorkspace("replaced-run")).toThrow(expect.objectContaining({ code: "WORKSPACE_OWNERSHIP_REQUIRED" }));
     expect(fs.readFileSync(path.join(managed.workspacePath, "replacement.txt"), "utf8")).toBe("preserve replacement\n");
   });
+
+  test("ownership verification rejects redirected workspace paths and symlinked markers", async () => {
+    const root = tempRoot();
+    const workspacesRoot = path.join(root, "runs");
+    const manager = createWorkspaceManager({ projectRoot, workspacesRoot });
+    const target = resolveTarget({ projectRoot, env: {} });
+
+    const redirected = await manager.prepareWorkspace({ runId: "redirected-run", target });
+    const outside = path.join(root, "redirected-outside");
+    fs.renameSync(redirected.workspacePath, outside);
+    fs.symlinkSync(outside, redirected.workspacePath, "dir");
+    expect(() => manager.verifyWorkspaceOwnership({ runId: "redirected-run", workspace: redirected }))
+      .toThrow(expect.objectContaining({ code: "WORKSPACE_OWNERSHIP_REQUIRED" }));
+
+    const marked = await manager.prepareWorkspace({ runId: "symlink-marker", target });
+    const markerPath = path.join(marked.workspacePath, marked.ownershipMarker);
+    fs.unlinkSync(markerPath);
+    const markerTarget = path.join(root, "marker-target.json");
+    fs.writeFileSync(markerTarget, JSON.stringify({ runId: marked.runId, ownershipToken: marked.ownershipToken }));
+    fs.symlinkSync(markerTarget, markerPath);
+    expect(() => manager.verifyWorkspaceOwnership({ runId: "symlink-marker", workspace: marked }))
+      .toThrow(expect.objectContaining({ code: "WORKSPACE_OWNERSHIP_REQUIRED" }));
+  });
 });

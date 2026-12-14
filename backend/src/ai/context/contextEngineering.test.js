@@ -27,6 +27,15 @@ describe("ranked repository context and verification localization", () => {
     expect(loadWorkspaceInstructions({ workspaceRoot: root, maxChars: 17 })).toEqual({ path: "AGENTS.md", text: "Keep changes smal", truncated: true });
   });
 
+  it("rejects a symlinked AGENTS.md and reads only a bounded regular CLAUDE.md fallback", () => {
+    const outside = path.join(root, "outside.md");
+    fs.writeFileSync(outside, "outside instructions");
+    fs.symlinkSync(outside, path.join(root, "AGENTS.md"));
+    fs.writeFileSync(path.join(root, "CLAUDE.md"), "C".repeat(100000));
+    const result = loadWorkspaceInstructions({ workspaceRoot: root, maxChars: 25 });
+    expect(result).toEqual({ path: "CLAUDE.md", text: "C".repeat(25), truncated: true });
+  });
+
   it("extracts failure names, source locations and assertions within the strict JSON budget", () => {
     const result = summarizeVerificationFailure({
       profileId: "full", exitCode: 1, failureReason: "TESTS_FAILED", testsExecuted: 4, testsFailed: 2,

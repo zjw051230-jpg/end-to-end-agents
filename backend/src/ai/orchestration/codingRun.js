@@ -81,6 +81,8 @@ function createCodingRunExecutor({
       if (workspace.ownershipMarker) policy.forbiddenSegments.add(workspace.ownershipMarker);
 
       emit("workspace.ready", {
+        writablePrefixes: execution.writablePrefixes,
+        targetKind: target.targetId || target.kind,
         workspace: {
           id: runId,
           targetId: target.targetId,
@@ -315,22 +317,24 @@ async function executeFollowupRun({ context, request, manager, config, targetRes
     if (suppliedPath !== registeredPath || (supplied.baseCommit && supplied.baseCommit !== registered.baseCommit)) {
       throw codedWorkspaceUnavailable();
     }
-    workspace = registered;
-    verifyFollowupOwnership(workspace, runId);
+    workspace = typeof manager.verifyWorkspaceOwnership === "function"
+      ? manager.verifyWorkspaceOwnership({ runId, workspace: supplied })
+      : registered;
+    if (typeof manager.verifyWorkspaceOwnership !== "function") verifyFollowupOwnership(workspace, runId);
   } catch (error) {
     if (error?.code === "WORKSPACE_UNAVAILABLE") throw error;
     throw codedWorkspaceUnavailable();
   }
 
-  const target = targetResolver({ config, projectRoot: config.projectRoot, requestedPath: request.targetPath, requestedKind: request.targetKind });
+  const target = targetResolver({ config, projectRoot: config.projectRoot, requestedPath: request.targetPath, requestedKind: request.targetKind || workspace.targetKind });
   const workspaceRoot = workspace.workspacePath;
   const profileSet = profiles || resolveVerificationProfiles(target.targetId || target.kind, config.verificationProfiles);
   const runBudgets = { ...budgets, ...(request.budgets || {}) };
   const budget = createRunBudget({ ...runBudgets, ...(nowImpl ? { nowImpl } : {}) });
   const execution = buildExecutionPolicy({
     workspace,
-    targetKind: target.targetId || target.kind,
-    writablePrefixes: request.writablePrefixes,
+    targetKind: request.targetKind || workspace.targetKind || target.targetId || target.kind,
+    writablePrefixes: request.writablePrefixes === null ? undefined : request.writablePrefixes,
     verificationProfiles: profileSet,
     budgets: { ...DEFAULT_RUN_BUDGETS, ...runBudgets },
   });
@@ -343,10 +347,11 @@ async function executeFollowupRun({ context, request, manager, config, targetRes
   const publicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState });
   const currentDiff = getGitDiff({ workspaceRoot, baseCommit: workspace.baseCommit, policy, maxLines: 120 });
   const currentDiffText = String(currentDiff.patchText || "").slice(0, 10000) || "No current diff.";
-  emit("workspace.ready", { workspace: supplied });
+  emit("workspace.ready", { workspace: supplied, writablePrefixes: execution.writablePrefixes, targetKind: request.targetKind || workspace.targetKind || target.targetId || target.kind });
   const verificationRuntime = createToolRuntime({ workspaceRoot, baseCommit: workspace.baseCommit, policy, profiles: profileSet, maxOutputChars: maxToolOutputChars, mode: "coding" });
   const loopDetector = createLoopDetector();
   loopDetector.recordPatchHash(patchState.patchHash);
+  const previousTurns = boundedPriorConversation(request.previousMessages, request.followupInstruction);
   const codingMessages = [{
     role: "user",
     content: [
@@ -356,6 +361,7 @@ async function executeFollowupRun({ context, request, manager, config, targetRes
       `Original requirement:\n${request.requirement || ""}`,
       `Current workspace changed files: ${JSON.stringify(publicPatch.changedFiles)}\nCurrent diff summary: ${publicPatch.additions} additions, ${publicPatch.deletions} deletions; patchHash ${patchState.patchHash}.\nBounded current diff:\n${currentDiffText}`,
       `New user follow-up instruction:\n${request.followupInstruction}`,
+      ...(previousTurns ? [`Prior conversation turns (oldest first):\n${previousTurns}`] : []),
       `Compact repository map:\n${repoMap.text}`,
       ...(workspaceInstructions ? [`Workspace Instructions (${workspaceInstructions.path}):\n${workspaceInstructions.text}`] : []),
       ...(request.previousPlan ? [`Previously approved plan:\n${JSON.stringify(request.previousPlan)}`] : []),
@@ -378,6 +384,10 @@ async function executeFollowupRun({ context, request, manager, config, targetRes
     emit("patch.updated", { patchHash: nextPatchState.patchHash, changedFiles: nextPublicPatch.changedFiles, additions: nextPublicPatch.additions, deletions: nextPublicPatch.deletions });
     return { patchState: nextPatchState, loopDetection: loopDetector.recordPatchHash(nextPatchState.patchHash) };
   };
+  if (typeof manager.verifyWorkspaceOwnership === "function") {
+    try { manager.verifyWorkspaceOwnership({ runId, workspace: supplied }); }
+    catch { throw codedWorkspaceUnavailable(); }
+  }
   const result = await runBoundedAgentLoop({
     phase: "coding", messages: codingMessages, modelClient,
     toolRuntime: verificationRuntime, budget, loopDetector, emit, signal, verifyBeforeFinish, onMutation,
@@ -407,6 +417,28 @@ async function executeFollowupRun({ context, request, manager, config, targetRes
     if (signal?.aborted || approval?.decision === "reject" || approval?.decision === "superseded") return { status: signal?.aborted ? "cancelled" : "verified", patchState: finalPatchState, verificationReceipt };
   }
   return { status: "verified", patchState: finalPatchState, verificationReceipt, checklist: result.checklist, budget: budget.snapshot() };
+}
+
+function boundedPriorConversation(messages, currentInstruction) {
+  if (!Array.isArray(messages)) return "";
+  const current = String(currentInstruction || "").trim();
+  let rows = messages.filter((message) => message && (message.role === "user" || message.role === "assistant")
+    && typeof message.text === "string" && message.text.trim())
+    .sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+  if (rows.length && rows[rows.length - 1].role === "user" && rows[rows.length - 1].text.trim() === current) rows = rows.slice(0, -1);
+  rows = rows.slice(-10);
+  let output = "";
+  for (const message of rows) {
+    const row = `${message.role}: ${message.text.trim()}`;
+    const separator = output ? "\n" : "";
+    if (output.length + separator.length + row.length > 4000) {
+      const remaining = 4000 - output.length - separator.length;
+      if (remaining > 0) output += separator + row.slice(0, remaining);
+      break;
+    }
+    output += separator + row;
+  }
+  return output;
 }
 
 function verifyFollowupOwnership(workspace, runId) {

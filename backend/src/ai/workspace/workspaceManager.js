@@ -165,6 +165,36 @@ function createWorkspaceManager({ projectRoot, workspacesRoot } = {}) {
   const resolvedWorkspacesRoot = path.resolve(workspacesRoot || path.join(resolvedProjectRoot, "runtime-workspaces"));
   const metadataRoot = path.join(resolvedWorkspacesRoot, ".meta");
 
+  function verifyWorkspaceOwnership({ runId, workspace } = {}) {
+    validateRunId(runId);
+    if (!workspace?.workspacePath) throw codedError("Workspace is unavailable", "WORKSPACE_UNAVAILABLE", 409);
+    let realRoot; let realWorkspace;
+    try { realRoot = fs.realpathSync(resolvedWorkspacesRoot); realWorkspace = fs.realpathSync(workspace.workspacePath); }
+    catch { throw codedError("Workspace path cannot be resolved", "WORKSPACE_OWNERSHIP_REQUIRED", 403); }
+    const pathStats = fs.lstatSync(workspace.workspacePath);
+    const expectedWorkspace = path.join(realRoot, runId);
+    if (!pathStats.isDirectory() || pathStats.isSymbolicLink() || !pathIsStrictlyInside(realRoot, realWorkspace)
+      || realWorkspace !== expectedWorkspace) throw codedError("Workspace is outside its registered location", "WORKSPACE_OWNERSHIP_REQUIRED", 403);
+    const registered = readOwnershipMetadata(path.join(metadataRoot, `${runId}.json`), runId, path.resolve(workspace.workspacePath));
+    if (path.resolve(registered.workspacePath) !== path.resolve(workspace.workspacePath)
+      || (workspace.ownershipMarker && workspace.ownershipMarker !== registered.ownershipMarker)
+      || (workspace.ownershipToken && workspace.ownershipToken !== registered.ownershipToken)
+      || (workspace.baseCommit && workspace.baseCommit !== registered.baseCommit)
+      || (workspace.branch && workspace.branch !== registered.branch)) {
+      throw codedError("Workspace does not match its registered metadata", "WORKSPACE_OWNERSHIP_REQUIRED", 403);
+    }
+    verifyOwnershipMarker(realWorkspace, registered);
+    try {
+      const gitRoot = fs.realpathSync(git(["rev-parse", "--show-toplevel"], realWorkspace));
+      const branch = git(["branch", "--show-current"], realWorkspace);
+      const baseCommit = git(["rev-parse", "--verify", "HEAD^{commit}"], realWorkspace);
+      if (gitRoot !== realWorkspace || branch !== registered.branch || baseCommit !== registered.baseCommit) {
+        throw new Error("Git workspace metadata mismatch");
+      }
+    } catch { throw codedError("Workspace Git ownership cannot be verified", "WORKSPACE_OWNERSHIP_REQUIRED", 403); }
+    return registered;
+  }
+
   async function prepareWorkspace({ runId, target, baseCommit } = {}) {
     validateRunId(runId);
     fs.mkdirSync(resolvedWorkspacesRoot, { recursive: true });
@@ -360,6 +390,7 @@ function createWorkspaceManager({ projectRoot, workspacesRoot } = {}) {
   return {
     prepareWorkspace,
     getWorkspace,
+    verifyWorkspaceOwnership,
     listWorkspaces,
     cleanupWorkspace,
   };

@@ -29,6 +29,7 @@ function fixture() {
   fs.writeFileSync(path.join(workspace, "change.txt"), "change\n");
   const run = {
     id: "run-test", requirement: "Add a safe change", status: "verified",
+    writablePrefixes: null,
     workspace: { workspacePath: workspace, baseCommit, branch: "ai-run/run-test", ownershipMarker, targetKind: "builtin_fixture" },
     baselineReceipt: { passed: true },
     latestVerificationReceipt: { passed: true, testsExecuted: 1, testsPassed: 1, patchHash: null, baseCommit },
@@ -128,6 +129,27 @@ describe("isolated run delivery gate", () => {
     expect(fs.readFileSync(path.join(f.source, "source.txt"), "utf8")).toBe("untouched\n");
     expect(git(f.workspace, "log", "-1", "--format=%B")).not.toMatch(/Co-Authored-By:.*Claude/i);
     expect(events[0].type).toBe("run.committed");
+  });
+
+  it("binds preview and commit to persisted scope and review generation before Git mutation", () => {
+    f = fixture();
+    const patchHash = previewRunDelivery({ run: f.run, policy: f.policy }).currentPatchHash;
+    f.run.latestVerificationReceipt.patchHash = patchHash;
+    f.run.approvals.delivery.patchHash = patchHash;
+    f.run.writablePrefixes = ["src"];
+    const scoped = previewRunDelivery({ run: f.run, policy: f.policy });
+    expect(scoped.reviewGeneration).toBe(1);
+    expect(scoped.canCommit).toBe(false);
+
+    f.run.writablePrefixes = null;
+    f.run.reviewGeneration = 2;
+    f.run.approvals.delivery.reviewGeneration = 2;
+    const before = git(f.workspace, "rev-parse", "HEAD");
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy, expectedPatchHash: patchHash, reviewGeneration: 1 }))
+      .toThrow(expect.objectContaining({ code: "STALE_REVIEW_GENERATION", statusCode: 409 }));
+    expect(() => commitRunDelivery({ run: f.run, policy: f.policy, expectedPatchHash: "old-hash", reviewGeneration: 2 }))
+      .toThrow(expect.objectContaining({ code: "STALE_PATCH_HASH", statusCode: 409 }));
+    expect(git(f.workspace, "rev-parse", "HEAD")).toBe(before);
   });
 
   it("blocks sandbox remote PRs and previews", () => {

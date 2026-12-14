@@ -376,7 +376,7 @@ function createAiRouter({ config, taskStore, runController } = {}) {
     try {
       const run = durableRuns.getRun(req.params.taskId);
       if (run) {
-        const policy = createWorkspacePolicy({ workspaceRoot: run.workspace?.workspacePath || "." });
+        const policy = createWorkspacePolicy({ workspaceRoot: run.workspace?.workspacePath || ".", ...(Array.isArray(run.writablePrefixes) ? { writablePrefixes: run.writablePrefixes } : {}) });
         return res.json({ delivery: previewRunDelivery({ run, policy }) });
       }
       const task = taskStore.get(req.params.taskId);
@@ -393,8 +393,9 @@ function createAiRouter({ config, taskStore, runController } = {}) {
     try {
       const run = durableRuns.getRun(req.params.taskId);
       if (run) {
-        const policy = createWorkspacePolicy({ workspaceRoot: run.workspace?.workspacePath || "." });
-        const result = commitRunDelivery({ run, runController: durableRuns, policy });
+        const policy = createWorkspacePolicy({ workspaceRoot: run.workspace?.workspacePath || ".", ...(Array.isArray(run.writablePrefixes) ? { writablePrefixes: run.writablePrefixes } : {}) });
+        const { expectedPatchHash, reviewGeneration } = req.body || {};
+        const result = commitRunDelivery({ run, runController: durableRuns, policy, expectedPatchHash, reviewGeneration });
         return res.status(201).json(result);
       }
       const task = taskStore.get(req.params.taskId);

@@ -141,6 +141,8 @@ describe("bounded coding-verify-repair executor", () => {
       (request) => editTurn(request, caseInsensitiveSearchLine, trimmedSearchLine, "followup-edit"),
       toolTurn("run_verification", { profileId: "full" }, "followup-verification"),
       toolTurn("finish", {}, "followup-finish"),
+      toolTurn("run_verification", { profileId: "full" }, "second-followup-verification"),
+      toolTurn("finish", {}, "second-followup-finish"),
     ]);
     const initial = harness.controller.startRun({
       requirement: "Add optional case-insensitive issue title search via a caseInsensitive filter",
@@ -175,6 +177,17 @@ describe("bounded coding-verify-repair executor", () => {
     await harness.controller.waitForIdle(initial.id);
     expect(harness.controller.getRun(initial.id).status).toBe("verified");
     expect(harness.provider.requests.at(-4).messages.map((message) => message.content || "").join("\n")).toContain("New user follow-up instruction:");
+
+    const secondInstruction = "Use the earlier review decision and keep the same behavior.";
+    harness.controller.continueRun(initial.id, { instruction: secondInstruction });
+    await waitForStatus(harness.controller, initial.id, "awaiting_delivery_approval");
+    const secondPrompt = harness.provider.requests.at(-2).messages.map((message) => message.content || "").join("\n");
+    const history = secondPrompt.split("Prior conversation turns (oldest first):")[1] || "";
+    expect(history).toContain("user: Trim surrounding whitespace from the case-insensitive query.");
+    expect(history).toContain("assistant: Host verification passed.");
+    expect(secondPrompt.split(secondInstruction).length - 1).toBe(1);
+    harness.controller.approveRun(initial.id, { gate: "delivery", expectedPatchHash: harness.controller.getRun(initial.id).pendingGate.patchHash });
+    await harness.controller.waitForIdle(initial.id);
   });
 
   it("runs search, read, edit, verification, and finish in an isolated Patchboard workspace", async () => {
@@ -201,6 +214,8 @@ describe("bounded coding-verify-repair executor", () => {
     expect(harness.controller.getRun(initial.id).status).toBe("verified");
     expect(harness.provider.requests.length).toBeGreaterThan(0);
     expect(harness.controller.eventStore.readEvents(initial.id).map((event) => event.type)).toContain("baseline.completed");
+    const editCompletion = harness.controller.eventStore.readEvents(initial.id).find((event) => event.type === "tool.completed" && event.payload.tool === "edit_file");
+    expect(editCompletion.payload.relativePath).toBe("src/services/issueService.js");
   });
 
   it("feeds a real failure summary into a repair edit and verifies the repaired workspace", async () => {
@@ -581,6 +596,7 @@ function createHarness(turns, options = {}) {
   const controller = createRunController({
     projectRoot: temporaryRoot,
     runsDir: path.join(temporaryRoot, "runs"),
+    verifyWorkspace: baseWorkspaceManager.verifyWorkspaceOwnership,
     executeRun,
   });
   return { controller, provider, temporaryRoot };

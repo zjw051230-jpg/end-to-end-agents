@@ -4,7 +4,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { evaluatePreCompletionChecklist } = require("../verification/preCompletionChecklist");
 const { computeWorkspacePatchState, getGitDiff } = require("../tools/diffTool");
-const { assertPathInWorkspace } = require("../workspace/workspacePolicy");
+const { assertPathInWorkspace, createWorkspacePolicy } = require("../workspace/workspacePolicy");
 
 const COMMIT_ELIGIBLE_STATUSES = new Set(["verified", "awaiting_delivery_approval"]);
 
@@ -57,21 +57,23 @@ function previewRunDelivery({ run, policy } = {}) {
   if (!workspace?.workspacePath || !workspace?.baseCommit) {
     throw gateError(409, "WORKSPACE_UNAVAILABLE", "Run workspace is unavailable");
   }
+  const effectivePolicy = policyWithRunScope(workspace.workspacePath, policy, run.writablePrefixes);
+  const reviewGeneration = Number(run.reviewGeneration || 1);
   const checklist = evaluatePreCompletionChecklist({
     workspaceRoot: workspace.workspacePath,
     baseCommit: workspace.baseCommit,
-    policy,
+    policy: effectivePolicy,
     baselineReceipt: run.baselineReceipt,
     latestVerificationReceipt: run.latestVerificationReceipt,
     requireDeliveryApproval: true,
-    approvedPatchHash: run.approvals?.delivery?.patchHash || null,
+    approvedPatchHash: Number(run.approvals?.delivery?.reviewGeneration || 1) === reviewGeneration ? run.approvals?.delivery?.patchHash || null : null,
   });
   const patchState = computeWorkspacePatchState({ workspaceRoot: workspace.workspacePath, baseCommit: workspace.baseCommit });
-  const allowedFiles = readableFiles(workspace.workspacePath, patchState.changedFiles, policy);
+  const allowedFiles = readableFiles(workspace.workspacePath, patchState.changedFiles, effectivePolicy);
   const publicDiff = getGitDiff({
     workspaceRoot: workspace.workspacePath,
     baseCommit: workspace.baseCommit,
-    policy,
+    policy: effectivePolicy,
     maxLines: Number.MAX_SAFE_INTEGER,
   });
   const counts = countDiffLines(publicDiff.patchText);
@@ -80,6 +82,7 @@ function previewRunDelivery({ run, policy } = {}) {
   const canCommit = commitEligible && checklist.ready;
   return {
     runId: run.id,
+    reviewGeneration,
     branchName: workspace.branch,
     baseCommit: workspace.baseCommit,
     currentPatchHash: patchState.patchHash,
@@ -88,7 +91,7 @@ function previewRunDelivery({ run, policy } = {}) {
     deletions: counts.deletions,
     patchText: publicDiff.patchText,
     verificationReceipt: run.latestVerificationReceipt || null,
-    approvedPatchHash: run.approvals?.delivery?.patchHash || null,
+    approvedPatchHash: Number(run.approvals?.delivery?.reviewGeneration || 1) === reviewGeneration ? run.approvals?.delivery?.patchHash || null : null,
     checklist: publicChecklist,
     canCommit,
     remoteDisabled: workspace.targetKind === "builtin_fixture",
@@ -96,11 +99,22 @@ function previewRunDelivery({ run, policy } = {}) {
   };
 }
 
-function commitRunDelivery({ run, runController, policy } = {}) {
+function commitRunDelivery({ run, runController, policy, expectedPatchHash, reviewGeneration } = {}) {
   if (!COMMIT_ELIGIBLE_STATUSES.has(run?.status)) {
     throw gateError(409, "RUN_NOT_COMMIT_ELIGIBLE", "Run is not eligible for delivery commit", { status: run?.status });
   }
   const preview = previewRunDelivery({ run, policy });
+  if (expectedPatchHash !== undefined || reviewGeneration !== undefined) {
+    if (reviewGeneration === undefined || Number(reviewGeneration) !== Number(run.reviewGeneration || 1)) {
+      throw gateError(409, "STALE_REVIEW_GENERATION", "The delivery review has been superseded", { reviewGeneration: run.reviewGeneration || 1 });
+    }
+    if (expectedPatchHash === undefined || expectedPatchHash !== preview.currentPatchHash) {
+      throw gateError(409, "STALE_PATCH_HASH", "The workspace patch has changed since preview", { currentPatchHash: preview.currentPatchHash });
+    }
+  }
+  if (Number(run.approvals?.delivery?.reviewGeneration || 1) !== Number(run.reviewGeneration || 1)) {
+    throw gateError(409, "STALE_REVIEW_GENERATION", "Delivery approval does not match the current review", { reviewGeneration: run.reviewGeneration || 1 });
+  }
   const receipt = run.latestVerificationReceipt;
   if (!receipt || receipt.passed !== true || !(receipt.testsExecuted > 0)) {
     throw gateError(409, "VERIFICATION_REQUIRED", "Successful verification is required", { verificationReceipt: receipt || null });
@@ -123,7 +137,7 @@ function commitRunDelivery({ run, runController, policy } = {}) {
 
   const candidate = computeWorkspacePatchState({ workspaceRoot: cwd, baseCommit: run.workspace.baseCommit });
   assertCandidateHash(candidate, preview.currentPatchHash);
-  const changedFiles = validateChangedFiles(candidate.changedFiles);
+  const changedFiles = validateChangedFiles(candidate.changedFiles, run.writablePrefixes);
   const commitMessage = [
     `feat: deliver run ${run.id}`,
     "",
@@ -238,7 +252,7 @@ function assertCandidateHash(candidate, expectedHash) {
   }
 }
 
-function validateChangedFiles(changedFiles) {
+function validateChangedFiles(changedFiles, writablePrefixes) {
   if (!Array.isArray(changedFiles)) throw gateError(409, "UNSAFE_CHANGED_PATH", "Candidate changed files are invalid");
   for (const relativePath of changedFiles) {
     if (typeof relativePath !== "string" || !relativePath || relativePath.startsWith("bytes:")
@@ -246,8 +260,18 @@ function validateChangedFiles(changedFiles) {
       || relativePath.split(/[\\/]/).includes("..")) {
       throw gateError(409, "UNSAFE_CHANGED_PATH", "Candidate contains a path that cannot be staged literally", { relativePath });
     }
+    if (Array.isArray(writablePrefixes) && !writablePrefixes.some((prefix) => relativePath === prefix || relativePath.startsWith(`${prefix}/`))) {
+      throw gateError(409, "SCOPE_DENIED", "Candidate contains a file outside the persisted writable scope", { relativePath });
+    }
   }
   return [...changedFiles];
+}
+
+function policyWithRunScope(workspaceRoot, policy, writablePrefixes) {
+  const supplied = policy || createWorkspacePolicy({ workspaceRoot });
+  if (writablePrefixes === null) return supplied;
+  if (writablePrefixes === undefined) writablePrefixes = [];
+  return createWorkspacePolicy({ workspaceRoot, writablePrefixes, forbiddenSegments: [...(supplied.forbiddenSegments || [])] });
 }
 
 function verifyCandidateTree(cwd, baseCommit, treeHash, changedFiles) {
