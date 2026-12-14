@@ -30,6 +30,7 @@ export function submitAutonomousRun({
   requirePlanApproval,
   requireDeliveryApproval,
   targetPath,
+  targetKind,
 } = {}) {
   return readData(axios.post("/api/ai/tasks", {
     requirement,
@@ -37,6 +38,7 @@ export function submitAutonomousRun({
     requirePlanApproval,
     requireDeliveryApproval,
     ...(targetPath ? { targetPath } : {}),
+    ...(targetKind ? { targetKind } : {}),
   }));
 }
 

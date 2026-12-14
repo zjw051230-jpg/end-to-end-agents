@@ -13,10 +13,11 @@ import {
   fetchTask,
   fetchTasks,
   submitAutonomousRun,
+  submitRunFollowup,
   submitTask,
   fetchConfig,
 } from "../../lib/apiClient";
-import { CodingRunWorkbench } from "./CodingRunWorkbench";
+import { CodingRunWorkbench, groupThreadActions } from "./CodingRunWorkbench";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
@@ -36,6 +37,7 @@ vi.mock("../../lib/apiClient", () => ({
   fetchTasks: vi.fn(),
   getRunEventsUrl: vi.fn((runId) => `/api/ai/tasks/${runId}/events`),
   submitAutonomousRun: vi.fn(),
+  submitRunFollowup: vi.fn(),
   submitTask: vi.fn(),
 }));
 
@@ -95,6 +97,7 @@ describe("CodingRunWorkbench", () => {
     cancelRun.mockResolvedValue({ run: createRun({ status: "cancelled" }) });
     deliveryCommit.mockResolvedValue({ task: createRun({ status: "committed" }), delivery: { status: "committed" } });
     submitTask.mockResolvedValue({ task: { id: "legacy-task" } });
+    submitRunFollowup.mockResolvedValue({ run: createRun({ status: "running" }) });
   });
 
   test("opens the Focus Composer with four starter cards and expandable run settings", async () => {
@@ -134,6 +137,88 @@ describe("CodingRunWorkbench", () => {
     expect(getTargetLabel({ targetRepoExplicit: true, targetRepoPath: "/workspace/demo" }, "autonomous")).toBe("demo");
     expect(getTargetLabel({ targetRepoExplicit: false, targetRepoPath: "/workspace/demo" }, "legacy")).toBe("demo");
     expect(getTargetLabel({}, "legacy")).toBe("Target not configured");
+  });
+
+  test("groupThreadActions collapses exploration, edits, and verification into readable groups", () => {
+    const groups = groupThreadActions([
+      { seq: 1, type: "tool.completed", payload: { tool: "read_file", path: "src/a.js", durationMs: 80 } },
+      { seq: 2, type: "tool.completed", payload: { tool: "search_code", query: "summary", durationMs: 20 } },
+      { seq: 3, type: "tool.completed", payload: { tool: "edit_file", path: "src/a.js", additions: 5, deletions: 1 } },
+      { seq: 4, type: "tool.completed", payload: { tool: "create_file", path: "src/b.js", additions: 3 } },
+      { seq: 5, type: "verification.completed", payload: { passed: true, receipt: { passed: true, profileId: "full", testsPassed: 40, testsExecuted: 40, durationMs: 276 } } },
+    ]);
+
+    expect(groups.map((group) => group.type)).toEqual(["explore", "edit", "verify"]);
+    expect(groups[0].events).toHaveLength(2);
+    expect(groups[0].summary).toBe("探索了 1 个文件 · 1 次搜索");
+    expect(groups[1].events.map((event) => event.payload.path)).toEqual(["src/a.js", "src/b.js"]);
+    expect(groups[1].summary).toBe("修改了 2 个文件 (+8 −1)");
+    expect(groups[2].summary).toBe("测试通过 (full) · 40/40 · 276 ms");
+  });
+
+  test("opens the diff drawer from review controls and edited filenames, with file navigation", async () => {
+    const patchText = [
+      "diff --git a/src/a.js b/src/a.js", "--- a/src/a.js", "+++ b/src/a.js", "@@ -1 +1 @@", "-const a = 0;", "+const a = 1;",
+      "diff --git a/src/b.js b/src/b.js", "--- a/src/b.js", "+++ b/src/b.js", "@@ -1 +1 @@", "-const b = 0;", "+const b = 1;",
+    ].join("\n");
+    const run = createRun({
+      id: "drawer-run",
+      status: "verified",
+      patchSummary: { changedFiles: ["src/a.js", "src/b.js"], additions: 2, deletions: 2, patchHash: "drawer-hash" },
+      workspace: { workspacePath: "/tmp/drawer-run" },
+    });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    fetchRunEvents.mockResolvedValue({ events: [
+      { seq: 1, type: "tool.completed", payload: { tool: "edit_file", path: "src/a.js" } },
+      { seq: 2, type: "tool.completed", payload: { tool: "edit_file", path: "src/b.js" } },
+    ] });
+    deliveryPreview.mockResolvedValue({ delivery: { patchText, changedFiles: ["src/a.js", "src/b.js"], additions: 2, deletions: 2, currentPatchHash: "drawer-hash" } });
+
+    render(<CodingRunWorkbench />);
+    const drawer = await screen.findByRole("complementary", { name: "代码变更审阅" });
+    expect((await within(drawer).findByRole("button", { name: "src/a.js" })).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "关闭代码变更抽屉" }));
+    fireEvent.click(screen.getByRole("button", { name: "查看变更" }));
+    expect(within(screen.getByRole("complementary", { name: "代码变更审阅" })).getByRole("button", { name: "src/a.js" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "下一个" }));
+    const activeFilter = within(screen.getByRole("complementary", { name: "代码变更审阅" })).getByRole("button", { name: "src/b.js" });
+    expect(activeFilter.getAttribute("aria-pressed")).toBe("true");
+
+    const editSummary = await screen.findByText(/修改了 2 个文件/);
+    fireEvent.click(editSummary);
+    fireEvent.click(document.querySelector(".codex-action-files .codex-file-link"));
+    expect(within(screen.getByRole("complementary", { name: "代码变更审阅" })).getByRole("button", { name: "src/a.js" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("submits an eligible follow-up in the same workspace and clears the previous delivery preview", async () => {
+    const patchHash = "followup-patch";
+    const run = createRun({
+      id: "followup-run",
+      status: "verified",
+      approvals: { delivery: { patchHash } },
+      patchSummary: { patchHash, changedFiles: ["src/current.js"], additions: 1, deletions: 0 },
+      workspace: { workspacePath: "/tmp/followup-run" },
+    });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    let followupAccepted = false;
+    fetchTask.mockImplementation(() => Promise.resolve({ task: followupAccepted ? { ...run, status: "running" } : run }));
+    deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: patchHash, patchText: "diff --git a/src/current.js b/src/current.js\n", changedFiles: ["src/current.js"], checklist: { ready: true }, canCommit: true } });
+    submitRunFollowup.mockImplementation(() => {
+      followupAccepted = true;
+      return Promise.resolve({ run: { ...run, status: "running", delivery: { currentPatchHash: patchHash }, approvals: { delivery: { patchHash } } } });
+    });
+
+    render(<CodingRunWorkbench />);
+    const followup = await screen.findByLabelText("Follow-up instruction");
+    fireEvent.change(followup, { target: { value: "再补一个键盘操作测试" } });
+    fireEvent.click(screen.getByRole("button", { name: "继续执行" }));
+
+    await waitFor(() => expect(submitRunFollowup).toHaveBeenCalledWith("followup-run", "再补一个键盘操作测试"));
+    expect(await screen.findByText("再补一个键盘操作测试")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "批准提交" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "提交到隔离分支" })).toBeNull();
+    expect(deliveryPreview).toHaveBeenCalledTimes(1);
   });
 
   test("returns to the Focus Composer with + 新建任务 from an active run", async () => {
@@ -200,8 +285,10 @@ describe("CodingRunWorkbench", () => {
       });
     });
 
-    expect(await screen.findByText("search_files · Found two matching components")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "验证与耗时" }));
+    const searchGroup = await screen.findByText(/次搜索/);
+    fireEvent.click(searchGroup);
+    expect(screen.getByText(/搜索代码 · Found two matching components/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "耗时与追踪" }));
     const usage = screen.getByRole("region", { name: "运行耗时与用量" });
     expect(within(usage).getByText("总 Token").parentElement.textContent).toContain("640");
     expect(within(usage).getByText("总耗时").parentElement.textContent).toContain("800 ms");
@@ -243,13 +330,11 @@ describe("CodingRunWorkbench", () => {
     } });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: /^代码变更/ }));
     expect(await screen.findByText("-const label = 'Old';")).toBeTruthy();
     expect(screen.getByText("+const label = 'Ready';")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("tab", { name: "验证与耗时" }));
     expect(screen.getByRole("heading", { name: "验证结果" })).toBeTruthy();
-    expect(screen.getByText("full")).toBeTruthy();
+    expect(screen.getByText(/full ·/)).toBeTruthy();
     expect(screen.getByText("12 tests passed")).toBeTruthy();
     expect(screen.getByText("warning: one snapshot was updated")).toBeTruthy();
   });
@@ -309,13 +394,17 @@ describe("CodingRunWorkbench", () => {
   });
 
   test("cancels an active run from the run header", async () => {
-    const run = createRun({ id: "run-active", status: "running", plan: null });
+    const run = createRun({ id: "run-active", status: "verifying", plan: null });
     fetchTasks.mockResolvedValue({ tasks: [run] });
     fetchTask.mockResolvedValue({ task: run });
     const cancelledRun = createRun({ id: "run-active", status: "cancelled", plan: null });
     cancelRun.mockResolvedValue({ run: cancelledRun });
 
     render(<CodingRunWorkbench />);
+    await screen.findByRole("region", { name: "任务工作区" });
+    const progress = screen.getByRole("list", { name: "任务进度" });
+    expect(progress.querySelectorAll(".codex-progress-step--current")).toHaveLength(1);
+    expect(progress.querySelector(".codex-progress-step--current").textContent).toBe("验证");
     fireEvent.click(await screen.findByRole("button", { name: "停止运行" }));
 
     await waitFor(() => {
@@ -377,7 +466,7 @@ describe("CodingRunWorkbench", () => {
     expect(screen.getByText(diagnosis)).toBeTruthy();
     expect(screen.getByText("upstream detail")).toBeTruthy();
     expect(screen.queryByText("正在探索代码库并制定实施计划…")).toBeNull();
-    expect(document.querySelector(".run-progress-step--current")).toBeNull();
+    expect(document.querySelector(".codex-progress-step--current")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "修改配置并重试" }));
     expect(screen.getByLabelText("Autonomous requirement").value).toBe("修复任务列表分页");
     if (opensSettings) {
@@ -582,7 +671,7 @@ describe("CodingRunWorkbench", () => {
     deliveryPreview.mockResolvedValue({ delivery: { patchText, changedFiles: ["src/summary.js"], additions: 1, deletions: 1 } });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: /^代码变更/ }));
+    expect(await screen.findByRole("region", { name: "代码差异" })).toBeTruthy();
     expect(await screen.findByText("-const label = 'Old';")).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "双栏视图" }));
 
@@ -620,7 +709,7 @@ describe("CodingRunWorkbench", () => {
     fetchTask.mockResolvedValue({ task: run });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: "验证与耗时" }));
+    fireEvent.click(await screen.findByRole("button", { name: "耗时与追踪" }));
 
     expect(screen.getByRole("heading", { name: "运行用量" })).toBeTruthy();
     expect(screen.getByText("37.5%")).toBeTruthy();

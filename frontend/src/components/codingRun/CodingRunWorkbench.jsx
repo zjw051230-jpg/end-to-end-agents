@@ -10,6 +10,7 @@ import {
   fetchTasks,
   getRunEventsUrl,
   submitAutonomousRun,
+  submitRunFollowup,
 } from "../../lib/apiClient";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
@@ -32,6 +33,7 @@ const EVENT_TYPES = [
   "approval.granted", "approval.rejected", "model.completed", "tool.started", "tool.completed",
   "patch.updated", "verification.started", "verification.completed", "repair.started", "artifact.written",
   "run.verified", "run.committed", "run.pr_created", "run.stalled", "run.failed", "run.cancelled", "run.interrupted",
+  "run.followup", "assistant.message",
 ];
 
 function runFromResponse(data) {
@@ -156,6 +158,15 @@ function updateRunFromEvent(run, event) {
     case "verification.completed":
       next = { ...next, latestVerificationReceipt: payload.receipt || payload };
       break;
+    case "run.followup":
+    case "assistant.message": {
+      const message = payload.message || payload;
+      const normalized = typeof message === "string"
+        ? { role: event.type === "run.followup" ? "user" : "assistant", content: message }
+        : { role: message.role || (event.type === "run.followup" ? "user" : "assistant"), ...message };
+      next = { ...next, messages: [...(Array.isArray(next.messages) ? next.messages : []), normalized] };
+      break;
+    }
     case "repair.started":
       next = { ...next, status: "repairing", repairRounds: (Number(next.repairRounds) || 0) + 1 };
       break;
@@ -255,6 +266,104 @@ function planItems(value) {
   });
 }
 
+const EXPLORE_TOOLS = new Set(["read_file", "search_code", "search_files", "list_files", "git_diff"]);
+const EDIT_TOOLS = new Set(["edit_file", "create_file", "write_file"]);
+
+function threadEventDetails(event) {
+  return event?.payload && typeof event.payload === "object" ? event.payload : {};
+}
+
+function threadToolName(event) {
+  const payload = threadEventDetails(event);
+  return String(payload.tool || payload.name || payload.commandName || "").toLowerCase();
+}
+
+function threadEventPath(event) {
+  const payload = threadEventDetails(event);
+  const args = payload.args || {};
+  return payload.path || payload.filePath || payload.file || args.path || args.filePath || "";
+}
+
+function isVerificationAction(event) {
+  return event?.type === "verification.completed" || (event?.type === "tool.completed" && ["run_verification", "run_tests"].includes(threadToolName(event)));
+}
+
+function threadActionType(event) {
+  if (isVerificationAction(event)) return "verify";
+  if (event?.type !== "tool.completed") return "";
+  const tool = threadToolName(event);
+  if (EXPLORE_TOOLS.has(tool)) return "explore";
+  if (EDIT_TOOLS.has(tool)) return "edit";
+  return "";
+}
+
+function verificationReceipt(event) {
+  const payload = threadEventDetails(event);
+  return payload.receipt || payload;
+}
+
+function groupSummary(type, groupEvents) {
+  if (type === "explore") {
+    const paths = new Set(groupEvents.map(threadEventPath).filter(Boolean));
+    const searches = groupEvents.filter((event) => ["search_code", "search_files"].includes(threadToolName(event))).length;
+    const pieces = [];
+    if (paths.size) pieces.push(`探索了 ${paths.size} 个文件`);
+    if (searches) pieces.push(`${searches} 次搜索`);
+    return pieces.join(" · ") || "探索代码库";
+  }
+  if (type === "edit") {
+    const payload = groupEvents.map(threadEventDetails);
+    const paths = new Set(groupEvents.map(threadEventPath).filter(Boolean));
+    const additions = payload.reduce((sum, item) => sum + (Number(item.additions) || 0), 0);
+    const deletions = payload.reduce((sum, item) => sum + (Number(item.deletions) || 0), 0);
+    const count = paths.size || groupEvents.length;
+    const suffix = additions || deletions ? ` (+${additions} −${deletions})` : "";
+    return `修改了 ${count} 个文件${suffix}`;
+  }
+  const receipt = verificationReceipt(groupEvents[groupEvents.length - 1]);
+  const passed = receipt.passed === true;
+  const testsPassed = Number(receipt.testsPassed ?? receipt.passedCount);
+  const testsExecuted = Number(receipt.testsExecuted ?? receipt.totalTests);
+  const testSummary = Number.isFinite(testsPassed) && Number.isFinite(testsExecuted) && testsExecuted > 0 ? ` · ${testsPassed}/${testsExecuted}` : "";
+  const duration = Number(receipt.durationMs ?? threadEventDetails(groupEvents[groupEvents.length - 1]).durationMs);
+  const durationSummary = Number.isFinite(duration) && duration > 0 ? ` · ${duration} ms` : "";
+  return `${passed ? "测试通过" : "测试未通过"}${receipt.profileId ? ` (${receipt.profileId})` : ""}${testSummary}${durationSummary}`;
+}
+
+function groupThreadActions(events = []) {
+  const groups = [];
+  events.forEach((event) => {
+    // A completed tool call is the durable transcript record; its started event
+    // is intentionally omitted so each action appears only once.
+    const type = threadActionType(event);
+    if (!type) return;
+    const previous = groups[groups.length - 1];
+    if (previous?.type === type) previous.events.push(event);
+    else groups.push({ type, events: [event] });
+  });
+  return groups.map((group) => {
+    const durationMs = group.events.reduce((sum, event) => sum + (Number(event.durationMs ?? threadEventDetails(event).durationMs) || 0), 0);
+    return { ...group, summary: groupSummary(group.type, group.events), durationMs };
+  });
+}
+
+function formatThreadTime(value) {
+  const time = value ? new Date(value) : null;
+  return time && Number.isFinite(time.getTime())
+    ? time.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : "";
+}
+
+function threadMessageText(message) {
+  if (typeof message === "string") return message;
+  return message?.content || message?.text || message?.message || message?.summary || "";
+}
+
+function threadMessageRole(message) {
+  const role = String(message?.role || message?.type || message?.speaker || "").toLowerCase();
+  return role.includes("assistant") ? "assistant" : role.includes("user") ? "user" : "assistant";
+}
+
 const failureDiagnosis = {
   TARGET_REPO_NOT_FOUND: "未找到目标代码仓库，请在运行设置中切换为「内置 Patchboard」或检查本地路径是否存在。",
   MODEL_RATE_LIMITED: "模型 API 触发限流或额度上限（429），请稍后重试或检查模型套餐用量。",
@@ -275,7 +384,6 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [localSection, setLocalSection] = useState("runs");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [requireDeliveryApproval, setRequireDeliveryApproval] = useState(true);
-  const [tab, setTab] = useState("plan");
   const [events, setEvents] = useState([]);
   const [delivery, setDelivery] = useState(null);
   const [patchText, setPatchText] = useState("");
@@ -283,7 +391,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [actionLoading, setActionLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [diffDrawerOpen, setDiffDrawerOpen] = useState(false);
+  const [diffSelectedPath, setDiffSelectedPath] = useState("");
+  const [followupInstruction, setFollowupInstruction] = useState("");
+  const [followupSubmitting, setFollowupSubmitting] = useState(false);
+  const [followupStreamNonce, setFollowupStreamNonce] = useState(0);
   const requirementRef = useRef(null);
+  const followupRef = useRef(null);
   const activeSection = activeSectionProp ?? localSection;
   const setActiveSection = onSectionChange ?? setLocalSection;
   const standalone = activeSectionProp === undefined;
@@ -293,6 +408,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const lastEventSeqRef = useRef(0);
   const runGenerationRef = useRef(0);
   const submittingRef = useRef(false);
+  const followupSubmittingRef = useRef(false);
+  const manuallyClosedDiffRunRef = useRef(null);
+  const eventStreamRunRef = useRef(null);
 
   useEffect(() => {
     if (!activeRun?.id || !["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status)) return undefined;
@@ -365,9 +483,12 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     let pollTimer = null;
     let polling = false;
     let source = null;
-    seenEventSeqRef.current = new Set();
-    lastEventSeqRef.current = 0;
-    setEvents([]);
+    if (eventStreamRunRef.current !== runId) {
+      eventStreamRunRef.current = runId;
+      seenEventSeqRef.current = new Set();
+      lastEventSeqRef.current = 0;
+      setEvents([]);
+    }
 
     const generation = runGenerationRef.current;
     const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
@@ -463,7 +584,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       source?.close?.();
       if (pollTimer) window.clearInterval(pollTimer);
     };
-  }, [activeRun?.id, ingestEvent, updateRun]);
+  }, [activeRun?.id, followupStreamNonce, ingestEvent, updateRun]);
 
   useLayoutEffect(() => {
     const runId = activeRun?.id;
@@ -512,10 +633,23 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   );
   const deliveryApproved = Boolean(activeRun?.approvals?.delivery?.patchHash && activeRun.approvals.delivery.patchHash === currentPatchHash);
   const checklistReady = Boolean(delivery?.checklist?.ready);
-  const activityItems = useMemo(() => events.filter((event) => [
-    "tool.started", "tool.completed", "approval.requested", "approval.granted", "approval.rejected", "verification.started",
-    "plan.created", "verification.completed", "repair.started", "patch.updated", "run.verified", "run.committed", "run.stalled", "run.failed", "run.cancelled", "run.interrupted",
-  ].includes(event.type)).slice(-30).reverse(), [events]);
+  const threadGroups = useMemo(() => groupThreadActions(events), [events]);
+  const assistantMessages = useMemo(() => (Array.isArray(activeRun?.messages) ? activeRun.messages : [])
+    .filter((message) => threadMessageRole(message) === "assistant" && threadMessageText(message)), [activeRun?.messages]);
+  const userMessages = useMemo(() => {
+    const fromMessages = (Array.isArray(activeRun?.messages) ? activeRun.messages : [])
+      .filter((message) => threadMessageRole(message) === "user" && threadMessageText(message));
+    const followups = (Array.isArray(activeRun?.followUps) ? activeRun.followUps : [])
+      .map((message) => typeof message === "string" ? { role: "user", content: message } : message)
+      .filter((message) => threadMessageText(message));
+    const messages = [...fromMessages, ...followups];
+    if (!messages.some((message) => threadMessageText(message).trim() === String(activeRun?.requirement || "").trim())) {
+      messages.unshift({ role: "user", content: activeRun?.requirement || "" });
+    }
+    return messages;
+  }, [activeRun?.messages, activeRun?.followUps, activeRun?.requirement]);
+  const assistantSummary = (assistantMessages.length ? threadMessageText(assistantMessages[assistantMessages.length - 1]) : "")
+    || activeRun?.summary || activeRun?.result?.summary || activeRun?.delivery?.summary || "";
 
   async function submitRun(event) {
     event.preventDefault();
@@ -541,7 +675,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         activeRunRef.current = codingRun;
         setActiveRun(codingRun);
         setRuns((current) => [codingRun, ...current.filter((run) => run.id !== codingRun.id)]);
-        setTab("plan");
+        setTraceOpen(false);
+        setDiffDrawerOpen(false);
       }
       setRequirement("");
     } catch (requestError) {
@@ -549,6 +684,47 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
+    }
+  }
+
+  async function submitFollowup(event) {
+    event.preventDefault();
+    const instruction = followupInstruction.trim();
+    const runId = activeRun?.id;
+    if (!runId || !instruction || followupSubmittingRef.current) return;
+    const generation = runGenerationRef.current;
+    const isCurrent = () => selectedRunIdRef.current === runId && runGenerationRef.current === generation;
+    followupSubmittingRef.current = true;
+    setFollowupSubmitting(true);
+    setLoadError("");
+    try {
+      const response = await submitRunFollowup(runId, instruction);
+      if (!isCurrent()) return;
+      const returnedRun = runFromResponse(response);
+      const current = returnedRun?.id === runId ? returnedRun : activeRunRef.current;
+      const messages = Array.isArray(current?.messages) ? current.messages : [];
+      const alreadyIncluded = messages.some((message) => threadMessageRole(message) === "user" && threadMessageText(message).trim() === instruction);
+      const nextRun = {
+        ...current,
+        id: runId,
+        status: isActiveStatus(current?.status) ? current.status : "running",
+        pendingGate: null,
+        delivery: null,
+        approvals: { ...(current?.approvals || {}), delivery: null },
+        messages: alreadyIncluded ? messages : [...messages, { role: "user", content: instruction }],
+      };
+      updateRun(nextRun);
+      setDelivery(null);
+      setPatchText("");
+      setFollowupInstruction("");
+      setDiffDrawerOpen(false);
+      manuallyClosedDiffRunRef.current = null;
+      setFollowupStreamNonce((nonce) => nonce + 1);
+    } catch (requestError) {
+      if (isCurrent()) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to continue the run");
+    } finally {
+      followupSubmittingRef.current = false;
+      if (isCurrent()) setFollowupSubmitting(false);
     }
   }
 
@@ -618,7 +794,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setActiveRun(run);
     setDelivery(null);
     setPatchText("");
-    setTab("plan");
+    setFollowupSubmitting(false);
+    setTraceOpen(false);
+    setDiffDrawerOpen(false);
   }
 
   function startNewRun() {
@@ -629,11 +807,15 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setDelivery(null);
     setPatchText("");
     setEvents([]);
+    setTraceOpen(false);
+    setDiffDrawerOpen(false);
+    setDiffSelectedPath("");
+    setFollowupInstruction("");
+    setFollowupSubmitting(false);
     setLoadError("");
     setActionLoading(false);
     setRequirement("");
     setSelectedStarter("");
-    setTab("plan");
     setActiveSection("runs");
     window.requestAnimationFrame(() => requirementRef.current?.focus());
   }
@@ -645,7 +827,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     { title: "统计排除归档", requirement: "汇总统计默认排除已归档任务，并单独返回归档计数" },
   ];
 
-  const stages = ["探索代码", "生成计划", "修改代码", "自动验证"];
+  const stages = ["探索", "计划", "修改", "验证"];
   const terminalFailure = TERMINAL_FAILURES.has(activeRun?.status);
   const verificationOccurred = Boolean(activeRun?.latestVerificationReceipt || activeRun?.verificationReceipt || events.some((event) => event.type === "verification.started" || event.type === "verification.completed"));
   const terminalStage = activeRun?.latestVerificationReceipt || verificationOccurred || activeRun?.status === "verifying"
@@ -661,7 +843,6 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         : 1;
 
   const workspace = activeRun?.workspace || {};
-  const runUsage = activeRun?.usage || {};
   const targetName = workspace.targetId || activeRun?.targetId || activeRun?.targetPath || config?.targetRepoPath || "Patchboard";
   const targetDisplayName = String(targetName).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Patchboard";
   const commitReady = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status)
@@ -671,6 +852,31 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     .map((target) => typeof target === "string" ? { label: target, path: target } : target)
     .filter((target) => target && (target.path || target.targetPath || target.targetRepoPath || target.repoPath || target.id))
     .filter((target) => !target.builtIn && target.id !== "patchboard" && target.path !== "builtin:patchboard");
+
+  useEffect(() => {
+    manuallyClosedDiffRunRef.current = null;
+    setTraceOpen(false);
+    setDiffDrawerOpen(false);
+    setDiffSelectedPath("");
+    setFollowupInstruction("");
+  }, [activeRun?.id]);
+
+  useEffect(() => {
+    if (!activeRun?.id || !COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) || !changedFiles.length) return;
+    if (manuallyClosedDiffRunRef.current !== activeRun.id) setDiffDrawerOpen(true);
+    if (!diffSelectedPath || !changedFiles.includes(diffSelectedPath)) setDiffSelectedPath(changedFiles[0] || "");
+  }, [activeRun?.id, activeRun?.status, changedFiles.join("|")]);
+
+  function openDiffForFile(path = "") {
+    manuallyClosedDiffRunRef.current = null;
+    setDiffSelectedPath(path || changedFiles[0] || "");
+    setDiffDrawerOpen(true);
+  }
+
+  function closeDiffDrawer() {
+    manuallyClosedDiffRunRef.current = activeRun?.id || null;
+    setDiffDrawerOpen(false);
+  }
 
   function retryFailedRun() {
     const run = activeRun || {};
@@ -691,7 +897,10 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     setDelivery(null); setPatchText(""); setEvents([]);
     setSettingsOpen(run.error?.code === "TARGET_REPO_NOT_FOUND");
     setLoadError("");
-    setTab("plan");
+    setTraceOpen(false);
+    setDiffDrawerOpen(false);
+    setDiffSelectedPath("");
+    setFollowupInstruction("");
     window.requestAnimationFrame(() => requirementRef.current?.focus());
   }
 
@@ -708,7 +917,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       {activeSection === "eval" ? (
         <div className="eval-workbench-content"><EvalDashboardPanel /></div>
       ) : (
-        <div className="coding-workbench-grid">
+        <div className={`coding-workbench-grid${activeRun && diffDrawerOpen ? " coding-workbench-grid--with-diff" : ""}`}>
           <aside className="workbench-left-rail" aria-label="任务历史">
             <button className="new-run-button" type="button" onClick={startNewRun}>+ 新建任务</button>
             <div className="run-history-heading">历史任务</div>
@@ -727,7 +936,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                       <span className={"run-list-dot run-list-dot--" + statusTone(run.status)} aria-hidden="true" />
                       <span className="run-list-copy">
                         <strong>{run.requirement || "未命名任务"}</strong>
-                        <small>{displayStatus(run)}</small>
+                        <small>{displayStatus(run)}{run.patchSummary?.changedFiles?.length > 0 && <> · <b className="diff-addition-count">+{formatCount(run.patchSummary.additions)}</b> <b className="diff-deletion-count">−{formatCount(run.patchSummary.deletions)}</b></>}</small>
                       </span>
                     </button>
                   </li>
@@ -737,152 +946,177 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
           </aside>
 
           {activeRun ? (
-            <section className="run-main-canvas" aria-label="任务工作区">
-              <header className="run-header">
-                <div className="run-header-title">
-                  <h1>{activeRun.requirement || activeRun.id}</h1>
-                  <span className={"run-status-label run-status-label--" + statusTone(activeRun.status)}>{displayStatus(activeRun)}</span>
-                </div>
-                <div className="run-header-actions">
-                  {CANCELABLE_STATUSES.has(activeRun.status) && (
-                    <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>停止运行</button>
-                  )}
-                  {COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && (
-                    <button className="button button-primary" type="button" disabled={actionLoading || !commitReady} onClick={createIsolatedCommit}>提交到隔离分支</button>
-                  )}
-                </div>
-              </header>
-              <p className="run-metadata">
-                <span>{targetDisplayName}</span>
-                {workspace.branch && <><span aria-hidden="true">·</span><span>{workspace.branch}</span></>}
-                {changedFiles.length > 0 && <><span aria-hidden="true">·</span><span><b className="diff-addition-count">+{formatCount(additions)}</b> / <b className="diff-deletion-count">−{formatCount(deletions)}</b></span></>}
-                {Number(runUsage.turns) > 0 && <><span aria-hidden="true">·</span><span>{formatCount(runUsage.turns)} 轮</span></>}
-                {Number(runUsage.totalTokens) > 0 && <><span aria-hidden="true">·</span><span>{formatCount(runUsage.totalTokens)} tokens</span></>}
-                {["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status) && <><span aria-hidden="true">·</span><span aria-live="polite">已运行 {elapsedSeconds}s</span></>}
-              </p>
-
-              <ol className="run-progress" aria-label="任务进度">
-                {stages.map((stage, index) => {
-                  const stageNumber = index + 1;
-                  const stopped = ["cancelled", "interrupted"].includes(activeRun?.status);
-                  const state = terminalFailure && stageNumber === completedStage ? (stopped ? "stopped" : "failed") : stageNumber < completedStage ? "complete" : !terminalFailure && stageNumber === completedStage && completedStage < stages.length ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
-                  return <li className={"run-progress-step run-progress-step--" + state} style={state === "stopped" ? { color: "var(--text-muted, #7b8494)" } : undefined} key={stage}><span style={state === "stopped" ? { background: "var(--surface-muted, #e8ebf0)", color: "var(--text-muted, #7b8494)" } : undefined}>{stageNumber}</span>{stage}</li>;
-                })}
-              </ol>
-
-              {pendingGate === "plan" && (
-                <section className="approval-banner approval-banner--plan" aria-label="计划待确认" role="status">
-                  <strong>计划已生成，请确认后开始修改</strong>
-                  <div className="approval-actions">
-                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("plan")}>批准并执行</button>
-                    <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("plan", "reject")}>驳回</button>
-                  </div>
-                </section>
-              )}
-              {pendingGate === "delivery" && (
-                <section className="approval-banner approval-banner--delivery" aria-label="提交待确认" role="status">
-                  <strong>验证已通过，确认允许创建隔离提交？</strong>
-                  <div className="approval-actions">
-                    <button className="button button-primary" type="button" disabled={actionLoading || !previewMatchesCurrentPatch} onClick={() => approveGate("delivery")}>批准提交</button>
-                    <button className="button button-secondary" type="button" onClick={() => setTab("changes")}>查看变更</button>
-                    <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>驳回</button>
-                  </div>
-                </section>
-              )}
-              {activeRun.status === "verified" && deliveryApprovalRequired && (
-                <section className="approval-banner approval-banner--delivery" aria-label="提交待确认">
-                  <strong>验证已通过，请确认后创建隔离提交</strong>
-                  <div className="approval-actions">
-                    <button className="button button-primary" type="button" disabled={actionLoading || !previewMatchesCurrentPatch} onClick={() => approveGate("delivery")}>批准提交</button>
-                    <button className="button button-primary" type="button" disabled={!previewMatchesCurrentPatch}>提交到隔离分支</button>
-                  </div>
-                </section>
-              )}
-              {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
-              {activeRun.status === "committed" && (
-                <p className="commit-result" aria-label="Delivery actions">已提交到隔离分支 · {activeRun.delivery?.commitHash || delivery?.commitHash || "提交已创建"}{delivery?.remoteDisabled === true ? " · 远程推送和 PR 已禁用" : ""}</p>
-              )}
-
-              <div className="artifact-tabs" role="tablist" aria-label="任务内容">
-                {[
-                  ["plan", "概览"],
-                  ["changes", "代码变更" + (changedFiles.length ? " (" + changedFiles.length + ")" : "")],
-                  ["verify", "验证与耗时"],
-                ].map(([value, label]) => (
-                  <button key={value} role="tab" aria-selected={tab === value} className={tab === value ? "artifact-tab active" : "artifact-tab"} type="button" onClick={() => setTab(value)}>{label}</button>
-                ))}
-              </div>
-
-              <div className="artifact-tab-panel">
-                {tab === "plan" && (
-                  <div className="overview-content">
-                    {terminalFailure && <section className="run-error-callout" role="alert" aria-label="运行失败诊断">
-                      <div><h2>运行未完成</h2><p>{failureDiagnosis[activeRun.error?.code] || "运行未能完成，请查看下方错误详情后重试。"}</p>
-                        {(activeRun.error?.message || activeRun.error?.reason) && <small>{activeRun.error.message || activeRun.error.reason}</small>}
-                      </div><button className="button button-primary" type="button" onClick={retryFailedRun}>修改配置并重试</button>
-                    </section>}
-                    <section className="plan-artifact" aria-label="执行计划">
-                      {activeRun.plan ? (
-                        <>
-                          <div className="plan-summary-block"><h2>{activeRun.plan.summary || "实施计划"}</h2></div>
-                          {planItems(activeRun.plan.assumptions).length > 0 && <div className="plan-section"><h3>范围约定</h3><ul>{planItems(activeRun.plan.assumptions).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
-                          {planItems(activeRun.plan.outOfScope).length > 0 && <div className="plan-section"><h3>暂不修改</h3><ul>{planItems(activeRun.plan.outOfScope).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
-                          {planItems(activeRun.plan.steps).length > 0 && <div className="plan-section"><h3>实施步骤</h3><ol className="plan-steps">{planItems(activeRun.plan.steps).map((step, index) => <li key={index + "-" + step}>{step}</li>)}</ol></div>}
-                          {planItems(activeRun.plan.candidateFiles).length > 0 && <div className="plan-section"><h3>涉及文件</h3><ul className="plan-inline-files">{planItems(activeRun.plan.candidateFiles).map((file) => <li key={file}><code>{file}</code></li>)}</ul></div>}
-                          {planItems(activeRun.plan.verificationStrategy).length > 0 && <div className="plan-section"><h3>验证方式</h3><ul>{planItems(activeRun.plan.verificationStrategy).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
-                          {planItems(activeRun.plan.risks).length > 0 && <div className="plan-section"><h3>风险</h3><ul className="risk-list">{planItems(activeRun.plan.risks).map((risk, index) => <li key={index + "-" + risk}>{risk}</li>)}</ul></div>}
-                        </>
-                      ) : terminalFailure ? null : <p className="muted-copy">{activeRun.status === "queued" ? "任务已排队，等待开始…" : "正在探索代码库并制定实施计划…"}</p>}
-                    </section>
-
-                    <section className="activity-content" aria-label="执行动态">
-                      <h2>执行动态</h2>
-                      {activityItems.length > 0 ? (
-                        <ol className="activity-list">
-                          {activityItems.map((event, index) => (
-                            <li className={"activity-event activity-event--" + eventTone(event.type)} key={(event.seq || event.timestamp || "event") + "-" + index}>
-                              <span className="activity-marker" aria-hidden="true" />
-                              <div><strong>{eventLabel(event)}</strong><time>{event.timestamp ? new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""}</time></div>
-                            </li>
-                          ))}
-                        </ol>
-                      ) : <p className="rail-empty">暂无执行动态</p>}
-                    </section>
-                  </div>
-                )}
-
-                {tab === "changes" && <UnifiedDiffView patchText={patchText} changedFiles={changedFiles} additions={additions} deletions={deletions} />}
-
-                {tab === "verify" && (
-                  <section className="verification-artifact" aria-label="验证与耗时">
-                    <div className="receipt-heading"><h2>验证结果</h2>{receipt && <span className={receipt.passed ? "receipt-result passed" : "receipt-result failed"}>{receipt.passed ? "通过" : "失败"}</span>}</div>
-                    {receipt ? (
-                      <dl className="receipt-grid">
-                        <div><dt>测试通过 / 执行</dt><dd>{formatCount(receipt.testsPassed)} / {formatCount(receipt.testsExecuted)}</dd></div>
-                        <div><dt>耗时</dt><dd>{Number(receipt.durationMs) || 0} ms</dd></div>
-                        <div><dt>验证配置</dt><dd>{receipt.profileId || "—"}</dd></div>
-                        <div><dt>变更摘要</dt><dd title={receipt.patchHash || ""}>{shortHash(receipt.patchHash)}</dd></div>
-                        {(receipt.failureReason || receipt.error?.message) && <div className="receipt-wide"><dt>失败原因</dt><dd>{receipt.failureReason || receipt.error?.message}</dd></div>}
-                      </dl>
-                    ) : <p className="muted-copy">验证结果将在运行后显示</p>}
-                    <div className="terminal-card" aria-label="验证日志">
-                      {(receipt?.stdoutTail || receipt?.stderrTail || activeRun?.error?.message || activeRun?.error?.reason || activeRun?.error?.detail) ? (
-                        <>
-                          {receipt?.stdoutTail && <div className="terminal-stream"><h3>标准输出</h3><pre>{receipt.stdoutTail}</pre></div>}
-                          {receipt?.stderrTail && <div className="terminal-stream terminal-stream--stderr"><h3>错误输出</h3><pre>{receipt.stderrTail}</pre></div>}
-                          {(activeRun?.error?.message || activeRun?.error?.reason || activeRun?.error?.detail) && <div className="terminal-stream terminal-stream--stderr"><h3>运行错误</h3><pre>{activeRun.error.message || activeRun.error.reason || activeRun.error.detail}</pre></div>}
-                        </>
-                      ) : <p className="terminal-empty">暂无验证日志</p>}
+            <>
+              <section className="codex-thread" aria-label="任务工作区">
+                <header className="codex-thread-header">
+                  <div className="codex-thread-heading">
+                    <h1 title={activeRun.requirement || activeRun.id}>{activeRun.requirement || activeRun.id}</h1>
+                    <div className="codex-thread-meta">
+                      <span>{targetDisplayName}{workspace.branch ? ` · ${workspace.branch}` : ""}</span>
+                      <span className={`codex-status-pill codex-status-pill--${statusTone(activeRun.status)}`}>{displayStatus(activeRun)}</span>
+                      {["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status) && <span aria-live="polite">已运行 {elapsedSeconds}s</span>}
                     </div>
-                    <TraceWaterfallPanel run={activeRun} />
-                  </section>
-                )}
-              </div>
-            </section>
+                  </div>
+                  <div className="codex-thread-actions">
+                    <button className="codex-quiet-control" type="button" aria-expanded={traceOpen} onClick={() => setTraceOpen((open) => !open)}>耗时与追踪</button>
+                    <button className="codex-quiet-control" type="button" aria-label={diffDrawerOpen ? "收起变更" : "查看变更"} aria-expanded={diffDrawerOpen} onClick={() => diffDrawerOpen ? closeDiffDrawer() : openDiffForFile()}>
+                      {diffDrawerOpen ? "收起变更" : "查看变更"}{changedFiles.length > 0 && <span className="codex-header-diff-count"><b className="diff-addition-count">+{formatCount(additions)}</b><b className="diff-deletion-count">−{formatCount(deletions)}</b></span>}
+                    </button>
+                    {CANCELABLE_STATUSES.has(activeRun.status) && <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>停止运行</button>}
+                  </div>
+                </header>
+
+                <ol className="codex-progress" aria-label="任务进度">
+                  {stages.map((stage, index) => {
+                    const stageNumber = index + 1;
+                    const stopped = ["cancelled", "interrupted"].includes(activeRun.status);
+                    const state = terminalFailure && stageNumber === completedStage ? (stopped ? "stopped" : "failed") : stageNumber < completedStage ? "complete" : !terminalFailure && stageNumber === completedStage && (completedStage < stages.length || activeRun.status === "verifying") ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
+                    return <li className={`codex-progress-step codex-progress-step--${state}`} key={stage}><span aria-hidden="true" />{stage}</li>;
+                  })}
+                </ol>
+
+                <div className="codex-thread-scroll">
+                  <div className="codex-thread-content">
+                    {userMessages[0] && <div className="codex-user-message" key="initial-user"><p>{threadMessageText(userMessages[0])}</p></div>}
+
+                    {activeRun.plan && <section className="codex-plan-card" aria-label="执行计划">
+                      <div className="codex-card-heading"><h2>{activeRun.plan.summary || "实施计划"}</h2></div>
+                      {planItems(activeRun.plan.steps).length > 0 && <div className="plan-section"><h3>实施步骤</h3><ol className="plan-steps">{planItems(activeRun.plan.steps).map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol></div>}
+                      {planItems(activeRun.plan.candidateFiles).length > 0 && <div className="plan-section"><h3>涉及文件</h3><ul className="plan-inline-files">{planItems(activeRun.plan.candidateFiles).map((file) => <li key={file}><button type="button" className="codex-file-link" onClick={() => openDiffForFile(file)}>{file}</button></li>)}</ul></div>}
+                      {planItems(activeRun.plan.assumptions).length > 0 && <div className="plan-section"><h3>范围约定</h3><ul>{planItems(activeRun.plan.assumptions).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>}
+                      {planItems(activeRun.plan.outOfScope).length > 0 && <div className="plan-section"><h3>暂不修改</h3><ul>{planItems(activeRun.plan.outOfScope).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>}
+                      {planItems(activeRun.plan.risks).length > 0 && <div className="plan-section"><h3>风险</h3><ul className="risk-list">{planItems(activeRun.plan.risks).map((risk, index) => <li key={`${index}-${risk}`}>{risk}</li>)}</ul></div>}
+                      {pendingGate === "plan" && <div className="codex-card-actions" role="status" aria-label="计划待确认">
+                        <span>计划已生成，请确认后开始修改</span>
+                        <div className="approval-actions">
+                          <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("plan")}>批准并执行</button>
+                          <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("plan", "reject")}>驳回</button>
+                        </div>
+                      </div>}
+                    </section>}
+
+                    {threadGroups.map((group, groupIndex) => {
+                      const groupClass = `codex-action-group${group.type === "edit" ? " codex-action-group--edit" : group.type === "verify" ? " codex-action-group--verify" : ""}`;
+                      const filePaths = [...new Set(group.events.map(threadEventPath).filter(Boolean))];
+                      return <details className={groupClass} key={`${group.type}-${group.events[0]?.seq ?? groupIndex}`}>
+                        <summary><span>{group.summary}</span>{group.durationMs > 0 && <small>{group.durationMs >= 1000 ? `${(group.durationMs / 1000).toFixed(1)} s` : `${group.durationMs} ms`}</small>}</summary>
+                        {group.type === "edit" && filePaths.length > 0 && <div className="codex-action-files">{filePaths.map((path) => <button key={path} type="button" className="codex-file-link" onClick={() => openDiffForFile(path)}>{path}</button>)}</div>}
+                        {group.type === "verify" ? group.events.map((event, index) => {
+                          const result = verificationReceipt(event);
+                          return <div className="codex-action-detail codex-verification-detail" key={`${event.seq ?? index}-verify`}>
+                            <dl className="receipt-grid">
+                              {result.profileId && <div><dt>验证配置</dt><dd>{result.profileId}</dd></div>}
+                              {(result.testsExecuted !== undefined || result.totalTests !== undefined) && <div><dt>测试通过 / 执行</dt><dd>{formatCount(result.testsPassed ?? result.passedCount)} / {formatCount(result.testsExecuted ?? result.totalTests)}</dd></div>}
+                              {result.patchHash && <div><dt>变更摘要</dt><dd title={result.patchHash}>{shortHash(result.patchHash)}</dd></div>}
+                              {(result.failureReason || result.error?.message) && <div className="receipt-wide"><dt>失败原因</dt><dd>{result.failureReason || result.error?.message}</dd></div>}
+                            </dl>
+                            <div className="terminal-card" aria-label="验证日志">
+                              {result.stdoutTail || result.stderrTail ? <>
+                                {result.stdoutTail && <div className="terminal-stream"><h3>标准输出</h3><pre>{result.stdoutTail}</pre></div>}
+                                {result.stderrTail && <div className="terminal-stream terminal-stream--stderr"><h3>错误输出</h3><pre>{result.stderrTail}</pre></div>}
+                              </> : <p className="terminal-empty">暂无验证日志</p>}
+                            </div>
+                            {formatThreadTime(event.timestamp) && <time>{formatThreadTime(event.timestamp)}</time>}
+                          </div>;
+                        }) : group.type === "edit" ? group.events.map((event, index) => <div className="codex-action-detail" key={`${event.seq ?? index}-edit`}><span>{threadToolName(event) === "create_file" || threadToolName(event) === "write_file" ? "新建文件" : "修改文件"}{threadEventPath(event) ? ` · ${threadEventPath(event)}` : ""}</span><time>{formatThreadTime(event.timestamp)}</time></div>) : group.events.map((event, index) => {
+                          const tool = threadToolName(event);
+                          const payload = threadEventDetails(event);
+                          const label = ({ read_file: "读取文件", search_code: "搜索代码", search_files: "搜索代码", list_files: "列出文件", git_diff: "查看差异" })[tool] || tool || "探索代码";
+                          const detail = threadEventPath(event) || payload.query || payload.args?.query || payload.summary || "";
+                          return <div className="codex-action-detail" key={`${event.seq ?? index}-explore`}><span>{label}{detail ? ` · ${detail}` : ""}</span><time>{formatThreadTime(event.timestamp)}</time></div>;
+                        })}
+                      </details>;
+                    })}
+
+                    {events.filter((event) => event.type === "approval.requested").map((event, index) => (
+                      <p className="codex-system-event" key={`approval-request-${event.seq ?? index}`}>{eventLabel(event)}</p>
+                    ))}
+
+                    {userMessages.slice(1).map((message, index) => <div className="codex-user-message" key={`followup-${index}`}><p>{threadMessageText(message)}</p></div>)}
+
+                    {assistantSummary && <section className="codex-assistant-summary" aria-label="Agent 摘要"><p>{assistantSummary}</p></section>}
+
+                    {COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && <section className="codex-delivery-card" aria-label="验证与交付">
+                      <div className="codex-delivery-heading">
+                        <h2>{activeRun.status === "awaiting_delivery_approval" ? "验证通过，等待交付确认" : activeRun.status === "committed" ? "已提交到隔离分支" : "验证通过"}</h2>
+                        {receipt && <span className={receipt.passed ? "receipt-result passed" : "receipt-result failed"}>{receipt.passed ? "通过" : "失败"}</span>}
+                      </div>
+                      {receipt && <p className="codex-verification-summary">{receipt.profileId ? `${receipt.profileId} · ` : ""}{formatCount(receipt.testsPassed)} / {formatCount(receipt.testsExecuted)} 项通过{Number(receipt.durationMs) > 0 ? ` · ${formatCount(receipt.durationMs)} ms` : ""}</p>}
+                      {receipt && <details className="codex-receipt-details">
+                        <summary>验证详情</summary>
+                        <h3>验证结果</h3>
+                        <dl className="receipt-grid">
+                          <div><dt>测试通过 / 执行</dt><dd>{formatCount(receipt.testsPassed)} / {formatCount(receipt.testsExecuted)}</dd></div>
+                          <div><dt>耗时</dt><dd>{formatCount(receipt.durationMs)} ms</dd></div>
+                          <div><dt>验证配置</dt><dd>{receipt.profileId || "—"}</dd></div>
+                          <div><dt>变更摘要</dt><dd title={receipt.patchHash || ""}>{shortHash(receipt.patchHash)}</dd></div>
+                          {(receipt.failureReason || receipt.error?.message) && <div className="receipt-wide"><dt>失败原因</dt><dd>{receipt.failureReason || receipt.error?.message}</dd></div>}
+                        </dl>
+                        <div className="terminal-card" aria-label="验证日志">
+                          {receipt.stdoutTail || receipt.stderrTail ? <>
+                            {receipt.stdoutTail && <div className="terminal-stream"><h3>标准输出</h3><pre>{receipt.stdoutTail}</pre></div>}
+                            {receipt.stderrTail && <div className="terminal-stream terminal-stream--stderr"><h3>错误输出</h3><pre>{receipt.stderrTail}</pre></div>}
+                          </> : <p className="terminal-empty">暂无验证日志</p>}
+                        </div>
+                      </details>}
+                      {changedFiles.length > 0 && <div className="codex-changed-files" aria-label="变更文件">{changedFiles.map((file) => <button key={file} type="button" className="codex-file-link" onClick={() => openDiffForFile(file)}>{file}</button>)}</div>}
+                      {pendingGate === "delivery" && <div className="codex-card-actions" role="status" aria-label="提交待确认">
+                        <span>确认允许创建隔离提交？</span>
+                        <div className="approval-actions">
+                          <button className="button button-primary" type="button" disabled={actionLoading || !previewMatchesCurrentPatch} onClick={() => approveGate("delivery")}>批准提交</button>
+                          <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>驳回</button>
+                        </div>
+                      </div>}
+                      {deliveryApprovalRequired && !pendingGate && <div className="codex-card-actions">
+                        <span>请确认变更后创建隔离提交</span>
+                        <div className="approval-actions">
+                          <button className="button button-primary" type="button" disabled={actionLoading || !previewMatchesCurrentPatch} onClick={() => approveGate("delivery")}>批准提交</button>
+                        </div>
+                      </div>}
+                      {COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && <div className="codex-delivery-ready">
+                        <span>{deliveryApproved ? `提交审批已通过${checklistReady ? " · 检查清单就绪" : ""}` : "提交前需要审批并完成检查清单"}</span>
+                        <button className="button button-primary" type="button" disabled={actionLoading || !commitReady} onClick={createIsolatedCommit}>提交到隔离分支</button>
+                      </div>}
+                      {activeRun.status === "committed" && <p className="commit-result" aria-label="Delivery actions">已提交到隔离分支 · {activeRun.delivery?.commitHash || delivery?.commitHash || "提交已创建"}{delivery?.remoteDisabled === true ? " · 远程推送和 PR 已禁用" : ""}</p>}
+                    </section>}
+
+                    {terminalFailure && <section className="codex-failure-card" role="alert" aria-label="运行失败诊断">
+                      <div><h2>{activeRun.status === "cancelled" || activeRun.status === "interrupted" ? "运行已停止" : "运行未完成"}</h2><p>{failureDiagnosis[activeRun.error?.code] || (activeRun.status === "cancelled" || activeRun.status === "interrupted" ? "本次运行已停止，可补充要求后继续。" : "运行未能完成，请查看错误详情后调整需求再试。")}</p>
+                        {(activeRun.error?.message || activeRun.error?.reason || activeRun.error?.detail) && <small>{activeRun.error.message || activeRun.error.reason || activeRun.error.detail}</small>}
+                      </div><button className="button button-secondary" type="button" onClick={retryFailedRun}>修改配置并重试</button>
+                    </section>}
+
+                    {traceOpen && <section className="codex-trace-sheet" aria-label="耗时与追踪详情"><TraceWaterfallPanel run={activeRun} /></section>}
+                    {activeRun.status === "committed" && !COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && <p className="commit-result" aria-label="Delivery actions">已提交到隔离分支 · {activeRun.delivery?.commitHash || delivery?.commitHash || "提交已创建"}{delivery?.remoteDisabled === true ? " · 远程推送和 PR 已禁用" : ""}</p>}
+                    {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
+                  </div>
+                </div>
+
+                {["verified", "awaiting_delivery_approval", "failed", "stalled"].includes(activeRun.status) && Boolean(workspace.workspacePath) && <form className="codex-followup-bar" onSubmit={submitFollowup}>
+                  <textarea ref={followupRef} aria-label="Follow-up instruction" placeholder="继续追问或补充修改指令…（⌘/Ctrl + Enter 发送）" rows={1} value={followupInstruction} onChange={(event) => setFollowupInstruction(event.target.value)} onKeyDown={(event) => {
+                    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                      event.preventDefault();
+                      if (!followupSubmittingRef.current) event.currentTarget.form?.requestSubmit();
+                    }
+                  }} />
+                  <button className="button button-primary" type="submit" disabled={followupSubmitting || !followupInstruction.trim()}>{followupSubmitting ? "正在继续…" : "继续执行"}</button>
+                </form>}
+              </section>
+
+              {diffDrawerOpen && <aside className="codex-diff-drawer" aria-label="代码变更审阅">
+                <header className="codex-diff-drawer-header">
+                  <div><h2>代码变更</h2><span className="codex-header-diff-count"><b className="diff-addition-count">+{formatCount(additions)}</b><b className="diff-deletion-count">−{formatCount(deletions)}</b></span></div>
+                  <button type="button" className="codex-drawer-close" aria-label="关闭代码变更抽屉" onClick={closeDiffDrawer}>×</button>
+                </header>
+                <div className="codex-diff-drawer-body">
+                  <UnifiedDiffView patchText={patchText} changedFiles={changedFiles} additions={additions} deletions={deletions} selectedPath={diffSelectedPath} onSelectPath={setDiffSelectedPath} />
+                </div>
+              </aside>}
+            </>
           ) : (
             <section className="focus-composer-area" aria-label="新建任务">
               <div className="focus-composer-content">
-                <h1>告诉 Agent 你想修改什么</h1>
+                <h1>你想让 Agent 做什么？</h1>
                 <form className="focus-composer" onSubmit={submitRun}>
                   <textarea
                     ref={requirementRef}
@@ -938,4 +1172,4 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   );
 }
 
-export { CodingRunWorkbench, updateRunFromEvent };
+export { CodingRunWorkbench, groupThreadActions, updateRunFromEvent };

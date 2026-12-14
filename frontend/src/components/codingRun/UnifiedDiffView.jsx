@@ -168,9 +168,15 @@ function SplitCell({ value, tone }) {
   );
 }
 
-function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, deletions = 0 }) {
-  const [selectedPath, setSelectedPath] = useState("");
+function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, deletions = 0, selectedPath: controlledSelectedPath, onSelectPath }) {
+  const [internalSelectedPath, setInternalSelectedPath] = useState("");
   const [viewMode, setViewMode] = useState("unified");
+  const isSelectionControlled = controlledSelectedPath !== undefined;
+  const selectedPath = isSelectionControlled ? controlledSelectedPath : internalSelectedPath;
+  const selectPath = (path) => {
+    if (!isSelectionControlled) setInternalSelectedPath(path);
+    onSelectPath?.(path);
+  };
   const sections = useMemo(() => parsePatchSections(patchText), [patchText]);
   const files = useMemo(() => {
     const paths = [...new Set([
@@ -186,7 +192,9 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
       };
     });
   }, [sections, changedFiles, additions, deletions]);
-  useEffect(() => { if (selectedPath && !files.some((file) => file.path === selectedPath)) setSelectedPath(""); }, [files, selectedPath]);
+  useEffect(() => {
+    if (selectedPath && !files.some((file) => file.path === selectedPath)) selectPath("");
+  }, [files, selectedPath]);
   const visibleSections = sections.filter((section) => !selectedPath || section.path === selectedPath);
   const hasVisibleChanges = sections.length > 0 && sections.some((section) => section.lines.length > 0);
   const totalAdditions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.additions, 0) : Number(additions) || 0;
@@ -203,7 +211,7 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
               className={!selectedPath ? "diff-filter active" : "diff-filter"}
               aria-label="全部文件"
               aria-pressed={!selectedPath}
-              onClick={() => setSelectedPath("")}
+              onClick={() => selectPath("")}
             >
               全部文件
             </button>
@@ -215,7 +223,7 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
               className={selectedPath === file.path ? "diff-filter active" : "diff-filter"}
               aria-label={file.path}
               aria-pressed={selectedPath === file.path}
-              onClick={() => setSelectedPath(file.path)}
+              onClick={() => selectPath(file.path)}
               title={file.path}
             >
               <span>{file.path}</span>
@@ -240,6 +248,16 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
               </button>
             ))}
           </div>
+          {files.length > 1 && <div className="diff-file-navigation" aria-label="变更文件导航">
+            <button type="button" onClick={() => {
+              const index = files.findIndex((file) => file.path === selectedPath);
+              selectPath(files[Math.max(0, index <= 0 ? 0 : index - 1)]?.path || files[0].path);
+            }} disabled={Boolean(selectedPath) && files.findIndex((file) => file.path === selectedPath) <= 0}>上一个</button>
+            <button type="button" onClick={() => {
+              const index = files.findIndex((file) => file.path === selectedPath);
+              selectPath(files[Math.min(files.length - 1, index < 0 ? 0 : index + 1)]?.path || files[0].path);
+            }} disabled={Boolean(selectedPath) && files.findIndex((file) => file.path === selectedPath) >= files.length - 1}>下一个</button>
+          </div>}
           <div className="diff-total" aria-label={`${totalAdditions} additions and ${totalDeletions} deletions`}>
             <strong>+{totalAdditions}</strong>
             <span>/</span>
