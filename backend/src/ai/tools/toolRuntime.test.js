@@ -51,10 +51,30 @@ describe("typed file tools and tool runtime", () => {
 
   test("edit_file rejects no matches, ambiguous matches, and stale hashes", () => {
     const original = fs.readFileSync(path.join(workspaceRoot, "src/sample.txt"), "utf8");
-    expect(editFile({ workspaceRoot, relativePath: "src/sample.txt", expectedHash: computeContentHash(original), edits: [{ target: "missing", replacement: "x" }], policy })).toMatchObject({ ok: false, errorCode: "NO_MATCH", editIndex: 0 });
+    expect(editFile({ workspaceRoot, relativePath: "src/sample.txt", expectedHash: computeContentHash(original), edits: [{ target: "missing", replacement: "x" }], policy })).toMatchObject({ ok: false, errorCode: "NO_MATCH", editIndex: 0, currentHash: computeContentHash(original), closestMatch: { startLine: expect.any(Number), endLine: expect.any(Number), excerpt: expect.stringContaining("1:") } });
     const ambiguous = editFile({ workspaceRoot, relativePath: "src/sample.txt", expectedHash: computeContentHash(original), edits: [{ target: "a", replacement: "x" }], policy });
     expect(ambiguous).toMatchObject({ ok: false, errorCode: "AMBIGUOUS_MATCH", matchCount: 4, matchLines: [1, 1, 2, 3] });
-    expect(editFile({ workspaceRoot, relativePath: "src/sample.txt", expectedHash: "stale", edits: [{ target: "alpha", replacement: "x" }], policy })).toMatchObject({ ok: false, errorCode: "STALE_FILE", currentHash: computeContentHash(original) });
+    expect(editFile({ workspaceRoot, relativePath: "src/sample.txt", expectedHash: "stale", edits: [{ target: "alpha", replacement: "x" }], policy })).toMatchObject({ ok: false, errorCode: "STALE_FILE", currentHash: computeContentHash(original), currentExcerpt: expect.stringContaining("1: alpha") });
+  });
+
+  test("edit_file syntax guards JavaScript and JSON without blocking ESM", () => {
+    const jsPath = path.join(workspaceRoot, "src/syntax.js");
+    const jsOriginal = "function answer() { return 1; }\n";
+    fs.writeFileSync(jsPath, jsOriginal);
+    const badJs = editFile({ workspaceRoot, relativePath: "src/syntax.js", expectedHash: computeContentHash(jsOriginal), edits: [{ target: "return 1", replacement: "return (" }], policy });
+    expect(badJs).toMatchObject({ ok: false, errorCode: "SYNTAX_ERROR", currentHash: computeContentHash(jsOriginal) });
+    expect(fs.readFileSync(jsPath, "utf8")).toBe(jsOriginal);
+
+    const jsonPath = path.join(workspaceRoot, "src/data.json");
+    const jsonOriginal = '{"ok": true}\n';
+    fs.writeFileSync(jsonPath, jsonOriginal);
+    const badJson = editFile({ workspaceRoot, relativePath: "src/data.json", expectedHash: computeContentHash(jsonOriginal), edits: [{ target: "true", replacement: "yes" }], policy });
+    expect(badJson).toMatchObject({ ok: false, errorCode: "SYNTAX_ERROR", currentHash: computeContentHash(jsonOriginal) });
+    expect(fs.readFileSync(jsonPath, "utf8")).toBe(jsonOriginal);
+
+    const esmOriginal = "export function answer() { return 1; }\n";
+    fs.writeFileSync(jsPath, esmOriginal);
+    expect(editFile({ workspaceRoot, relativePath: "src/syntax.js", expectedHash: computeContentHash(esmOriginal), edits: [{ target: "return 1", replacement: "return 2" }], policy }).ok).toBe(true);
   });
 
   test("replacement tokens stay literal and a failed edit batch makes no partial write", () => {

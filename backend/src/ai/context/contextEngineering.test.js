@@ -1,5 +1,44 @@
 const { createExploreEvidenceCollector } = require("./exploreHandoff");
 const { compactObservationHistory } = require("./observationBudget");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { buildCompactRepoMap, loadWorkspaceInstructions } = require("./repoMap");
+const { summarizeVerificationFailure } = require("./failureSummary");
+
+describe("ranked repository context and verification localization", () => {
+  let root;
+  beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "context-engineering-")); });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it("ranks referenced files, extracts exports and routes, and safely bounds workspace instructions", () => {
+    fs.writeFileSync(path.join(root, "package.json"), "{}");
+    fs.mkdirSync(path.join(root, "src"));
+    fs.writeFileSync(path.join(root, "src", "core.js"), "module.exports = { alpha, beta };\nrouter.get('/api/items', handler);\n");
+    fs.writeFileSync(path.join(root, "src", "entry.js"), "const core = require('./core');\n");
+    fs.writeFileSync(path.join(root, "src", "unused.js"), "function unused() {}\n");
+    fs.writeFileSync(path.join(root, "AGENTS.md"), "Keep changes small.\nUse the registered verification profile.");
+    const map = buildCompactRepoMap({ workspaceRoot: root, maxChars: 105 });
+    expect(map.text).toContain("src/core.js");
+    expect(map.text).not.toContain("src/unused.js");
+    const full = buildCompactRepoMap({ workspaceRoot: root, maxChars: 1000 }).text;
+    expect(full).toContain("alpha, beta");
+    expect(full).toContain("GET /api/items");
+    expect(loadWorkspaceInstructions({ workspaceRoot: root, maxChars: 17 })).toEqual({ path: "AGENTS.md", text: "Keep changes smal", truncated: true });
+  });
+
+  it("extracts failure names, source locations and assertions within the strict JSON budget", () => {
+    const result = summarizeVerificationFailure({
+      profileId: "full", exitCode: 1, failureReason: "TESTS_FAILED", testsExecuted: 4, testsFailed: 2,
+      stdoutTail: "✖ rejects invalid input\nnot ok 2 - handles empty values\nFAIL src/a.test.js > service\n    at run (backend/src/a.js:42:10)\nAssertionError: expected 1 to equal 2\nexpected: 1\nactual: 2",
+    }, { maxChars: 2200 });
+    expect(result.failingTests).toEqual(expect.arrayContaining(["rejects invalid input", "handles empty values", "src/a.test.js > service"]));
+    expect(result.locations).toContain("src/a.js:42");
+    expect(result.assertions.join(" ")).toContain("AssertionError");
+    const bounded = summarizeVerificationFailure({ profileId: "x", failureReason: "y", stdoutTail: "× " + "bad test ".repeat(400) }, { maxChars: 180 });
+    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(180);
+  });
+});
 
 describe("exploration evidence handoff", () => {
   it("replaces all excerpts when a reread observes a new file revision", () => {

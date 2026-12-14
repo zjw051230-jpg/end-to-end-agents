@@ -8,7 +8,7 @@ const { resolveVerificationProfiles } = require("../verification");
 const { runVerificationAsync } = require("../verification/verifier");
 const { evaluatePreCompletionChecklist } = require("../verification/preCompletionChecklist");
 const { createModelClient, stripThinkTags } = require("../model");
-const { buildCompactRepoMap } = require("../context/repoMap");
+const { buildCompactRepoMap, loadWorkspaceInstructions } = require("../context/repoMap");
 const { createExploreEvidenceCollector } = require("../context/exploreHandoff");
 const { buildTaskSpec, buildExecutionPolicy } = require("./executionPolicy");
 const { createRunBudget, DEFAULT_RUN_BUDGETS } = require("./runBudget");
@@ -103,6 +103,10 @@ function createCodingRunExecutor({
         skillHints: request.skillHints || [],
       });
       const repoMap = buildCompactRepoMap({ workspaceRoot, policy, maxChars: request.repoMapMaxChars || 4000 });
+      const workspaceInstructions = loadWorkspaceInstructions({ workspaceRoot, policy, maxChars: 1800 });
+      const instructionSection = workspaceInstructions
+        ? `Workspace Instructions (${workspaceInstructions.path}):\n${workspaceInstructions.text}`
+        : null;
       let priorLessons = "";
       if (request.memoryEnabled === true && lessonMemoryStore?.retrieveRelevantLessons) {
         try {
@@ -126,6 +130,7 @@ function createCodingRunExecutor({
           `Do not make changes during exploration. You have at most ${budget.limits.maxExploreTurns} explore turns; stop calling tools and return the JSON plan once you have inspected the key target files (usually 2-3 turns). Keep exploration focused: issue targeted searches and bounded reads (typically 2-4 tool calls per turn) and return your AgentPlan JSON once you have enough evidence. Skill hints are advisory and may be empty.`,
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
           `Compact repository map:\n${repoMap.text}`,
+          ...(instructionSection ? [instructionSection] : []),
           `Baseline verification:\n${JSON.stringify(baselineReceipt)}`,
           ...(priorLessons ? [priorLessons] : []),
         ].join("\n\n"),
@@ -189,6 +194,7 @@ function createCodingRunExecutor({
           'Run `run_verification` with `profileId: "full"` ONCE after completing your code & test edits (avoid running separate unit/api profiles before full unless debugging a failure), then call `finish` immediately once full verification passes.',
           "Run only registered verification profiles. Before finishing, pass the host pre-completion checklist.",
           `TaskSpec:\n${JSON.stringify(taskSpec)}`,
+          ...(instructionSection ? [instructionSection] : []),
           `Evidence-based plan:\n${JSON.stringify(plan)}`,
           `Explored Evidence Digest:\n${handoff.text}`,
           `Registered verification profiles: ${profileSet.map((profile) => profile.id).join(", ")}`,

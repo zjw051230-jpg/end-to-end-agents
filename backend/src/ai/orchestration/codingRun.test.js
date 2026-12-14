@@ -25,6 +25,18 @@ describe("plan normalization", () => {
     expect(plan.summary.endsWith("…")).toBe(true);
   });
 });
+
+describe("workspace instruction prompts", () => {
+  it("includes root AGENTS.md guidance in Explore and Coding prompts", async () => {
+    const harness = createHarness(happyTurns(caseInsensitiveSearchLine), { workspaceInstructions: "Keep API behavior stable. Prefer focused edits." });
+    const run = harness.controller.startRun({ requirement: "Make title search case insensitive", requirePlanApproval: false, requireDeliveryApproval: false });
+    await harness.controller.waitForIdle(run.id);
+    const explore = harness.provider.requests[0].messages.map((message) => message.content || "").join("\n");
+    const coding = harness.provider.requests[2].messages.map((message) => message.content || "").join("\n");
+    expect(explore).toContain("Workspace Instructions (AGENTS.md):\nKeep API behavior stable. Prefer focused edits.");
+    expect(coding).toContain("Workspace Instructions (AGENTS.md):\nKeep API behavior stable. Prefer focused edits.");
+  });
+});
 const { resolveVerificationProfiles } = require("../verification/verificationProfiles");
 const { computeWorkspacePatchState } = require("../tools/diffTool");
 const { createScriptedProvider } = require("../model");
@@ -503,10 +515,18 @@ function createHarness(turns, options = {}) {
   temporaryRoots.add(temporaryRoot);
   const provider = createScriptedProvider(turns);
   const config = { projectRoot, targetRepoExplicit: false };
-  const workspaceManager = createWorkspaceManager({
+  const baseWorkspaceManager = createWorkspaceManager({
     projectRoot,
     workspacesRoot: path.join(temporaryRoot, "runtime-workspaces"),
   });
+  const workspaceManager = options.workspaceInstructions ? {
+    ...baseWorkspaceManager,
+    async prepareWorkspace(args) {
+      const workspace = await baseWorkspaceManager.prepareWorkspace(args);
+      fs.writeFileSync(path.join(workspace.workspacePath, "AGENTS.md"), options.workspaceInstructions);
+      return workspace;
+    },
+  } : baseWorkspaceManager;
   const executeRun = createCodingRunExecutor({
     config,
     workspaceManager,
