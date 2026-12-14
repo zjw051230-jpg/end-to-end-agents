@@ -61,7 +61,6 @@ function createOpenAICompatibleProvider({
 
     const startedAt = Date.now();
     const effectiveTimeoutMs = timeoutMs ?? defaultTimeoutMs;
-    let hardQuotaError = null;
     const { value: payload, retryCount } = await withRetry(async () => {
       if (signal?.aborted) throw createModelError("Model request was aborted by the caller.", "MODEL_ABORTED", signal.reason);
 
@@ -122,8 +121,9 @@ function createOpenAICompatibleProvider({
             const rateLimit = response.status === 429 || /rate.?limit|token plan|quota/i.test(`${providerCode} ${details}`) || providerCode === "2056";
             if (rateLimit) error.code = "MODEL_RATE_LIMITED";
             else error.code = responsePayload?.error?.code;
-            if (rateLimit && (providerCode === "2056" || /token plan|quota.*(?:limit|exceed)|已达到.*用量上限/i.test(details))) hardQuotaError = error;
+            if (rateLimit && /^(2056|insufficient_quota|quota_exceeded|billing_hard_limit_reached)$/i.test(providerCode) || /token plan|quota.*(?:limit|exceed)|insufficient.?quota|billing.?hard.?limit|已达到.*用量上限/i.test(`${providerCode} ${details}`)) error.retryable = false;
             error.retryAfterMs = parseRetryAfter(response);
+            error.message = redact(error.message, apiKey);
             throw error;
           }
           if (invalidJson || !responsePayload || !Array.isArray(responsePayload.choices)
@@ -148,7 +148,7 @@ function createOpenAICompatibleProvider({
         if (signal && onCallerAbort) signal.removeEventListener("abort", onCallerAbort);
       }
     }, { maxRetries, sleepImpl, signal, onRetry: async (info) => {
-      if (hardQuotaError) throw hardQuotaError;
+      if (info?.error?.retryable === false || info?.error?.permanent === true) throw info.error;
       return onRetry?.(info);
     } });
 
@@ -167,6 +167,11 @@ function createOpenAICompatibleProvider({
   }
 
   return { providerName, model, completeTurn };
+}
+
+function redact(message, apiKey) {
+  return String(message).split(String(apiKey || "\u0000")).join("[REDACTED]")
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]+\b/g, "[REDACTED]");
 }
 
 module.exports = { createOpenAICompatibleProvider };

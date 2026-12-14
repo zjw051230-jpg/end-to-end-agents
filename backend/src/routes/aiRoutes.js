@@ -137,6 +137,7 @@ function createAiRouter({ config, taskStore, runController } = {}) {
         executionMode,
         agentMode,
         targetPath,
+        targetKind,
         requirePlanApproval,
         requireDeliveryApproval,
         metadata,
@@ -151,15 +152,11 @@ function createAiRouter({ config, taskStore, runController } = {}) {
           && taskMode !== TASK_MODES.ALGORITHM_COMPETITION
           && executionMode !== "legacy");
       if (autonomous) {
-        const explicitTargetPath = Object.prototype.hasOwnProperty.call(req.body || {}, "targetPath")
-          ? targetPath
-          : config.targetRepoExplicit === true
-            ? config.targetRepoPath || config.conduitRepoPath
-            : undefined;
         const run = durableRuns.startRun({
           requirement,
           taskMode: taskMode || "software_delivery",
-          ...(explicitTargetPath !== undefined ? { targetPath: explicitTargetPath } : {}),
+          ...(Object.hasOwn(req.body || {}, "targetPath") ? { targetPath } : {}),
+          ...(Object.hasOwn(req.body || {}, "targetKind") ? { targetKind } : {}),
           requirePlanApproval: requirePlanApproval !== false,
           requireDeliveryApproval: requireDeliveryApproval !== false,
           metadata: { ...(metadata || {}), applyChanges, runTests },

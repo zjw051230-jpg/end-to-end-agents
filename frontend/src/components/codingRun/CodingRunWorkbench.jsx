@@ -270,6 +270,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [requirement, setRequirement] = useState("");
   const [selectedStarter, setSelectedStarter] = useState("");
   const [targetPath, setTargetPath] = useState("");
+  const [selectedTargetMode, setSelectedTargetMode] = useState("default");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [localSection, setLocalSection] = useState("runs");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
@@ -529,7 +530,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         requirement: requirement.trim(),
         requirePlanApproval,
         requireDeliveryApproval,
-        ...(targetPath.trim() ? { targetPath: targetPath.trim() } : {}),
+        ...(selectedTargetMode === "patchboard" ? { targetKind: "patchboard" } : {}),
+        ...(selectedTargetMode === "custom" ? { targetPath: targetPath.trim() } : {}),
       });
       const newRun = runFromResponse(response);
       if (newRun?.id) {
@@ -645,9 +647,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
   const stages = ["探索代码", "生成计划", "修改代码", "自动验证"];
   const terminalFailure = TERMINAL_FAILURES.has(activeRun?.status);
+  const verificationOccurred = Boolean(activeRun?.latestVerificationReceipt || activeRun?.verificationReceipt || events.some((event) => event.type === "verification.started" || event.type === "verification.completed"));
+  const terminalStage = activeRun?.latestVerificationReceipt || verificationOccurred || activeRun?.status === "verifying"
+    ? 4 : activeRun?.patchSummary || activeRun?.edits?.length ? 3 : activeRun?.plan ? 2 : 1;
   const completedStage = activeRun?.status === "verified" || ["committed", "pr_created"].includes(activeRun?.status)
     ? 4
-    : activeRun?.patchSummary || ["verifying", "repairing"].includes(activeRun?.status)
+    : TERMINAL_FAILURES.has(activeRun?.status) ? terminalStage
+    : activeRun?.status === "verifying" ? 4
+    : activeRun?.patchSummary || ["repairing"].includes(activeRun?.status)
       ? 3
       : activeRun?.plan || ["awaiting_plan_approval", "awaiting_delivery_approval"].includes(activeRun?.status)
         ? 2
@@ -666,13 +673,23 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     .filter((target) => !target.builtIn && target.id !== "patchboard" && target.path !== "builtin:patchboard");
 
   function retryFailedRun() {
-    const failedRequirement = activeRun?.requirement || "";
+    const run = activeRun || {};
+    const failedRequirement = run.requirement || run.request?.requirement || "";
+    runGenerationRef.current += 1;
+    setActionLoading(false);
     setActiveRun(null);
     activeRunRef.current = null;
     selectedRunIdRef.current = null;
     setRequirement(failedRequirement);
     setSelectedStarter("");
-    setSettingsOpen(activeRun?.error?.code === "TARGET_REPO_NOT_FOUND");
+    const historicalTarget = run.targetPath ?? run.request?.targetPath ?? run.metadata?.requestSettings?.targetPath;
+    setTargetPath(typeof historicalTarget === "string" ? historicalTarget : "");
+    const settings = run.metadata?.requestSettings || {};
+    setSelectedTargetMode(run.targetKind === "builtin_fixture" || run.targetKind === "patchboard" || run.request?.targetKind === "patchboard" || settings.targetKind === "patchboard" ? "patchboard" : historicalTarget !== undefined ? "custom" : "default");
+    if (typeof run.requirePlanApproval === "boolean" || typeof run.request?.requirePlanApproval === "boolean" || typeof settings.requirePlanApproval === "boolean") setRequirePlanApproval(run.requirePlanApproval ?? run.request?.requirePlanApproval ?? settings.requirePlanApproval);
+    if (typeof run.requireDeliveryApproval === "boolean" || typeof run.request?.requireDeliveryApproval === "boolean" || typeof settings.requireDeliveryApproval === "boolean") setRequireDeliveryApproval(run.requireDeliveryApproval ?? run.request?.requireDeliveryApproval ?? settings.requireDeliveryApproval);
+    setDelivery(null); setPatchText(""); setEvents([]);
+    setSettingsOpen(run.error?.code === "TARGET_REPO_NOT_FOUND");
     setLoadError("");
     setTab("plan");
     window.requestAnimationFrame(() => requirementRef.current?.focus());
@@ -747,8 +764,9 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
               <ol className="run-progress" aria-label="任务进度">
                 {stages.map((stage, index) => {
                   const stageNumber = index + 1;
-                  const state = terminalFailure && stageNumber === completedStage ? "failed" : stageNumber < completedStage ? "complete" : !terminalFailure && stageNumber === completedStage && completedStage < stages.length ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
-                  return <li className={"run-progress-step run-progress-step--" + state} key={stage}><span>{stageNumber}</span>{stage}</li>;
+                  const stopped = ["cancelled", "interrupted"].includes(activeRun?.status);
+                  const state = terminalFailure && stageNumber === completedStage ? (stopped ? "stopped" : "failed") : stageNumber < completedStage ? "complete" : !terminalFailure && stageNumber === completedStage && completedStage < stages.length ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
+                  return <li className={"run-progress-step run-progress-step--" + state} style={state === "stopped" ? { color: "var(--text-muted, #7b8494)" } : undefined} key={stage}><span style={state === "stopped" ? { background: "var(--surface-muted, #e8ebf0)", color: "var(--text-muted, #7b8494)" } : undefined}>{stageNumber}</span>{stage}</li>;
                 })}
               </ol>
 
@@ -885,15 +903,15 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                   {settingsOpen && (
                     <div className="composer-settings" aria-label="运行设置">
                       <div className="target-presets" role="group" aria-label="预设目标仓库">
-                        <button className={!targetPath ? "target-preset active" : "target-preset"} type="button" onClick={() => setTargetPath("")}>内置 Patchboard</button>
+                        <button className={selectedTargetMode === "patchboard" ? "target-preset active" : "target-preset"} type="button" onClick={() => { setTargetPath(""); setSelectedTargetMode("patchboard"); }}>内置 Patchboard</button>
                         {availableExternalTargets.map((target, index) => {
                           const path = target.path || target.targetPath || target.targetRepoPath || target.repoPath || target.id;
                           const label = target.label || target.name || target.id || path;
-                          return <button className={targetPath === path ? "target-preset active" : "target-preset"} key={`${path}-${index}`} type="button" onClick={() => setTargetPath(path)}>{label}</button>;
+                          return <button className={targetPath === path && selectedTargetMode === "custom" ? "target-preset active" : "target-preset"} key={`${path}-${index}`} type="button" onClick={() => { setTargetPath(path); setSelectedTargetMode("custom"); }}>{label}</button>;
                         })}
-                        <span className="target-preset-hint">自定义路径</span>
+                        <button className={selectedTargetMode === "custom" ? "target-preset active" : "target-preset"} type="button" onClick={() => { setSelectedTargetMode("custom"); document.getElementById("target-path")?.focus(); }}>自定义路径</button>
                       </div>
-                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder={defaultTargetIsBuiltIn ? "默认：内置 Patchboard" : `默认：${defaultTargetLabel}`} /></label>
+                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => { setTargetPath(event.target.value); setSelectedTargetMode("custom"); }} placeholder={defaultTargetIsBuiltIn ? "默认：内置 Patchboard" : `默认：${defaultTargetLabel}`} /></label>
                       <label className="check-option"><input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />执行前确认计划</label>
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
                     </div>

@@ -57,7 +57,7 @@ function createCodingRunExecutor({
     };
     try {
       if (signal?.aborted) return { status: "cancelled" };
-      target = targetResolver({ config, projectRoot: config.projectRoot, explicitTargetPath: request.targetPath });
+      target = targetResolver({ config, projectRoot: config.projectRoot, requestedPath: request.targetPath, requestedKind: request.targetKind });
       workspace = await manager.prepareWorkspace({ runId, target });
       const workspaceRoot = workspace.workspacePath;
       protectOwnershipMarker(workspaceRoot, workspace.ownershipMarker);
@@ -144,7 +144,7 @@ function createCodingRunExecutor({
       });
       if (signal?.aborted || exploration.status === "cancelled") return { status: "cancelled" };
       if (exploration.status !== "completed") {
-        const failed = failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration);
+        const failed = failRun(emit, exploration.errorCode || "EXPLORE_FAILED", exploration.reason || "Read-only exploration did not complete", exploration, config);
         recordLesson(failed.status, failed.errorCode);
         return failed;
       }
@@ -277,12 +277,12 @@ function createCodingRunExecutor({
       const failed = failRun(emit, result.errorCode || "AGENT_LOOP_FAILED", result.reason || "The bounded coding loop did not verify successfully", {
         ...result,
         evidence: { patchHash: patchState.patchHash, changedFiles: publicPatch.changedFiles, budget: budget.snapshot() },
-      });
+      }, config);
       recordLesson(failed.status, failed.errorCode);
       return failed;
     } catch (error) {
       if (signal?.aborted || error?.code === "RUN_CANCELLED") return { status: "cancelled" };
-      const failed = failRun(emit, error?.code || "RUN_EXECUTION_FAILED", error?.message || String(error), { details: error?.details });
+      const failed = failRun(emit, error?.code || "RUN_EXECUTION_FAILED", error?.message || String(error), { details: error?.details }, config);
       recordLesson(failed.status, failed.errorCode);
       return failed;
     }
@@ -334,8 +334,11 @@ function truncateSummary(value, limit) {
   return `${head.slice(0, boundary > limit * 0.6 ? boundary + 1 : head.length).trimEnd()}…`;
 }
 
-function failRun(emit, code, message, details) {
-  const error = { code, message: String(message || "Run failed").slice(0, 1000) };
+function failRun(emit, code, message, details, config = {}) {
+  let safeMessage = String(message || "Run failed");
+  for (const secret of [config?.llm?.apiKey, config?.ark?.apiKey]) if (secret) safeMessage = safeMessage.split(String(secret)).join("[REDACTED]");
+  safeMessage = safeMessage.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]+\b/g, "[REDACTED]");
+  const error = { code, message: safeMessage.slice(0, 1000) };
   if (details !== undefined) error.details = details;
   emit("run.failed", { error });
   return { status: "failed", errorCode: code, reason: error.message, details };

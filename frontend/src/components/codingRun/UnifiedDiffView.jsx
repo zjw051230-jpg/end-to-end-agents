@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 function parsePatchSections(patchText) {
   const sections = [];
@@ -186,8 +186,9 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
       };
     });
   }, [sections, changedFiles, additions, deletions]);
+  useEffect(() => { if (selectedPath && !files.some((file) => file.path === selectedPath)) setSelectedPath(""); }, [files, selectedPath]);
   const visibleSections = sections.filter((section) => !selectedPath || section.path === selectedPath);
-  const hasVisibleChanges = visibleSections.some((section) => section.lines.length > 0);
+  const hasVisibleChanges = sections.length > 0 && sections.some((section) => section.lines.length > 0);
   const totalAdditions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.additions, 0) : Number(additions) || 0;
   const totalDeletions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.deletions, 0) : Number(deletions) || 0;
 

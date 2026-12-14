@@ -72,7 +72,8 @@ function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 12000
       totalLines: entry.totalLines,
       excerpt: entry.excerpt.slice(0, maxExcerptChars),
       full: candidates.has(entry.relativePath) && Number(entry.totalLines) <= maxFullFileLines
-        && entry.ranges.some((range) => range.startLine <= 1 && range.endLine >= Number(entry.totalLines)),
+        && entry.ranges.some((range) => range.startLine <= 1 && range.endLine >= Number(entry.totalLines))
+        && entry.excerpt.length < maxExcerptChars,
     }));
     const includedHits = searchHits.slice();
     const digest = { files: digestFiles, searchHits: includedHits };
@@ -90,6 +91,7 @@ function createExploreEvidenceCollector({ maxFiles = 12, maxExcerptChars = 12000
       if (index < 0) break;
       const fileIndex = digestFiles.length - index - 1;
       const excerpt = digestFiles[fileIndex].excerpt;
+      digestFiles[fileIndex].full = false;
       const excess = text.length - maxTotalChars;
       digestFiles[fileIndex].excerpt = excerpt.slice(0, Math.max(0, excerpt.length - Math.max(1, excess)));
       truncated = true;

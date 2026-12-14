@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 function notFound(targetPath, source) {
   const error = new Error(`Target repository was not found: ${targetPath}`);
@@ -17,21 +18,20 @@ function isDirectory(targetPath) {
   }
 }
 
-function resolveTarget({ config, env = process.env, projectRoot, explicitTargetPath } = {}) {
+function resolveTarget({ config, env = process.env, projectRoot, explicitTargetPath, requestedPath, requestedKind } = {}) {
   const root = path.resolve(projectRoot || (config && config.projectRoot) || path.resolve(__dirname, "../../../.."));
+  const hasPath = explicitTargetPath !== undefined || requestedPath !== undefined;
+  const selectedPath = requestedPath !== undefined ? requestedPath : explicitTargetPath;
+  if (requestedKind === "patchboard") return builtinTarget(root);
   let configuredPath;
   let source;
 
-  if (typeof explicitTargetPath === "string" && explicitTargetPath.trim().toLowerCase() === "patchboard") {
-    return builtinTarget(root);
-  }
-
-  if (explicitTargetPath !== undefined) {
+  if (hasPath) {
     source = "explicitTargetPath";
-    if (typeof explicitTargetPath !== "string" || explicitTargetPath.trim() === "") {
-      throw notFound(String(explicitTargetPath), source);
+    if (typeof selectedPath !== "string" || selectedPath.trim() === "") {
+      throw notFound(String(selectedPath), source);
     }
-    configuredPath = explicitTargetPath;
+    configuredPath = selectedPath;
   } else if (env && env.TARGET_REPO_PATH) {
     configuredPath = env.TARGET_REPO_PATH;
     source = "env.TARGET_REPO_PATH";
@@ -56,6 +56,12 @@ function resolveTarget({ config, env = process.env, projectRoot, explicitTargetP
     if (!fs.existsSync(resolvedPath) || !isDirectory(resolvedPath)) {
       throw notFound(resolvedPath, source);
     }
+    try {
+      const canonical = fs.realpathSync(resolvedPath);
+      const top = execFileSync("git", ["-C", canonical, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      execFileSync("git", ["-C", canonical, "rev-parse", "--verify", "HEAD"], { stdio: "ignore" });
+      if (fs.realpathSync(top) !== canonical) throw new Error("not repository root");
+    } catch { throw notFound(resolvedPath, source); }
     const displayName = path.basename(resolvedPath);
     return {
       kind: "external_repo",

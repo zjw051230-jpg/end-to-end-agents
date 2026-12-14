@@ -110,7 +110,8 @@ describe("target resolution and isolated workspaces", () => {
   test("falls back for missing legacy target and allows explicit Patchboard selection", () => {
     const missingPath = path.join(tempRoot(), "missing-legacy");
     expect(resolveTarget({ projectRoot, env: { CONDUIT_REPO_PATH: missingPath } })).toMatchObject({ targetId: "patchboard", kind: "builtin_fixture" });
-    expect(resolveTarget({ projectRoot, env: {}, explicitTargetPath: "PATCHBOARD" })).toMatchObject({ targetId: "patchboard", kind: "builtin_fixture" });
+    expect(resolveTarget({ projectRoot, env: {}, requestedKind: "patchboard" })).toMatchObject({ targetId: "patchboard", kind: "builtin_fixture" });
+    expect(() => resolveTarget({ projectRoot, env: {}, explicitTargetPath: "patchboard" })).toThrow(expect.objectContaining({ code: "TARGET_REPO_NOT_FOUND" }));
   });
 
   test("rejects blank explicit targets", () => {
@@ -129,6 +130,8 @@ describe("target resolution and isolated workspaces", () => {
 
   test("supports config based explicit targets and direct path precedence", () => {
     const externalPath = tempRoot();
+    execFileSync("git", ["init", externalPath], { stdio: "ignore" });
+    execFileSync("git", ["-C", externalPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial"], { stdio: "ignore" });
     expect(resolveTarget({
       projectRoot,
       env: {},
