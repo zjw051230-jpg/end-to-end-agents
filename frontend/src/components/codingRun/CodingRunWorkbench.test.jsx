@@ -7,6 +7,7 @@ import {
   cancelRun,
   deliveryCommit,
   deliveryPreview,
+  fetchArtifactContent,
   fetchEvalReports,
   fetchEvalTasks,
   fetchRunEvents,
@@ -20,6 +21,7 @@ import {
 import { CodingRunWorkbench, groupThreadActions, updateRunFromEvent } from "./CodingRunWorkbench";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
+import { DEMO_SCENARIOS } from "./demoScenarios";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
 import { App, getTargetLabel } from "../../App";
 
@@ -1078,5 +1080,108 @@ describe("CodingRunWorkbench", () => {
     const recognition = SpeechRecognitionMock.instances[0];
     act(() => recognition.onresult({ resultIndex: 0, results: [{ 0: { transcript: "增加边界测试" }, isFinal: true }] }));
     expect(input.value).toBe("保留现有行为 增加边界测试");
+  });
+
+  test("preset demos stay offline while switching scenarios, opening comparisons, and tracing", async () => {
+    const sourceInstances = [];
+    class Source { constructor() { sourceInstances.push(this); } addEventListener() {} close() {} }
+    vi.stubGlobal("EventSource", Source);
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(1));
+    const networkCalls = () => [fetchTask, fetchRunEvents, deliveryPreview, fetchArtifactContent, submitAutonomousRun, submitRunFollowup, approveRunGate, cancelRun, deliveryCommit].reduce((total, fn) => total + fn.mock.calls.length, 0);
+    const baseline = networkCalls();
+    for (const [title, scenario] of [["演示 1 · 精准修复", "demo-bugfix"], ["演示 2 · 跨栈自修复", "demo-cross-stack"], ["演示 3 · 模糊收敛+追问", "demo-vague-followup"]]) {
+      fireEvent.click(screen.getAllByRole("button").find((button) => button.textContent.includes(title)));
+      expect(screen.getByText("预设演示 · 离线回放")).toBeTruthy();
+      expect(screen.getByRole("heading", { name: title })).toBeTruthy();
+      expect(screen.getByText("patchboard · demo-preset")).toBeTruthy();
+      expect(scenario).toContain("demo-");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "重播" }));
+    fireEvent.click(screen.getByRole("button", { name: "更多" }));
+    fireEvent.click(screen.getByRole("button", { name: "跳至完成" }));
+    fireEvent.click(screen.getByRole("button", { name: "耗时与追踪" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "展示修改前后" })[0]);
+    const archiveToggle = screen.queryByRole("checkbox", { name: /包含已归档/ });
+    if (archiveToggle) {
+      fireEvent.click(archiveToggle);
+      expect(screen.getByText("当前统计范围：包含活跃与已归档")).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("tab", { name: "代码与测试对比" }));
+    const openDiff = screen.getByRole("button", { name: "打开完整代码 Diff" });
+    if (!openDiff.disabled) fireEvent.click(openDiff);
+    expect(networkCalls()).toBe(baseline);
+    expect(sourceInstances).toHaveLength(0);
+  });
+
+  test("a late initial task list cannot replace an active demo or bootstrap a live stream", async () => {
+    let resolveTasks;
+    fetchTasks.mockReturnValue(new Promise((resolve) => { resolveTasks = resolve; }));
+    const sourceInstances = [];
+    class Source { constructor() { sourceInstances.push(this); } addEventListener() {} close() {} }
+    vi.stubGlobal("EventSource", Source);
+    render(<CodingRunWorkbench />);
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    await act(async () => resolveTasks({ tasks: [createRun({ id: "late-live", status: "running" })] }));
+    expect(screen.getByText("预设演示 · 离线回放")).toBeTruthy();
+    expect(fetchTask).not.toHaveBeenCalled();
+    expect(fetchRunEvents).not.toHaveBeenCalled();
+    expect(deliveryPreview).not.toHaveBeenCalled();
+    expect(sourceInstances).toHaveLength(0);
+  });
+
+  test("scripted demo gates advance locally without live mutation calls", async () => {
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(1));
+    const apiFns = [fetchTask, fetchRunEvents, deliveryPreview, fetchArtifactContent, submitAutonomousRun, submitRunFollowup, approveRunGate, cancelRun, deliveryCommit];
+    const before = apiFns.map((fn) => fn.mock.calls.length);
+    let cursor = 0;
+    const enter = (label) => fireEvent.click(screen.getAllByRole("button").find((button) => button.textContent.includes(label)));
+    const walkToGate = (scenarioId, gate) => {
+      const stepIndex = DEMO_SCENARIOS.find((scenario) => scenario.id === scenarioId).steps.findIndex((step) => step.requiresGate === gate);
+      if (stepIndex < cursor) cursor = 0;
+      while (cursor < stepIndex) { fireEvent.click(screen.getByRole("button", { name: "下一步" })); cursor += 1; }
+      fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    };
+    enter("演示 1 · 精准修复");
+    walkToGate("demo-bugfix", "plan");
+    fireEvent.click(screen.getByRole("button", { name: "批准并执行（演示）" }));
+    cursor += 1;
+    walkToGate("demo-bugfix", "delivery");
+    fireEvent.click(screen.getByRole("button", { name: "批准提交（演示）" }));
+    cursor = 0;
+    enter("演示 3 · 模糊收敛+追问");
+    walkToGate("demo-vague-followup", "followup");
+    fireEvent.click(screen.getByRole("button", { name: "发送预设追问（演示）" }));
+    expect(apiFns.map((fn) => fn.mock.calls.length)).toEqual(before);
+  });
+
+  test("new task and eval navigation exit demo mode", async () => {
+    render(<CodingRunWorkbench />);
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 1 · 精准修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("button", { name: "+ 新建任务" }));
+    expect(screen.queryByText("预设演示 · 离线回放")).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: /演示 2 · 跨栈自修复/ }).at(-1));
+    fireEvent.click(screen.getByRole("tab", { name: "评测" }));
+    await waitFor(() => expect(screen.queryByText("预设演示 · 离线回放")).toBeNull());
+  });
+
+  test("selecting the already active historical run exits demo before the same-id shortcut", async () => {
+    const run = createRun({ id: "selected-live-run", status: "running" });
+    fetchTasks.mockResolvedValue({ tasks: [run] });
+    fetchTask.mockResolvedValue({ task: run });
+    const sourceInstances = [];
+    class Source { constructor() { sourceInstances.push(this); } addEventListener() {} close() {} }
+    vi.stubGlobal("EventSource", Source);
+    render(<CodingRunWorkbench />);
+    const historyButton = await screen.findByRole("button", { name: /选择任务：Add a compact delivery summary/ });
+    await waitFor(() => expect(sourceInstances.length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByRole("button").find((button) => button.textContent.includes("演示 1 · 精准修复")));
+    fireEvent.click(historyButton);
+    expect(screen.queryByText("预设演示 · 离线回放")).toBeNull();
+    await waitFor(() => expect(sourceInstances.length).toBeGreaterThan(1));
   });
 });

@@ -16,6 +16,9 @@ import { UnifiedDiffView } from "./UnifiedDiffView";
 import { TraceWaterfallPanel } from "./TraceWaterfallPanel";
 import { EvalDashboardPanel } from "./EvalDashboardPanel";
 import { useVoiceInput, VoiceInputButton } from "./useVoiceInput";
+import { useDemoPlayback } from "./demoPlayback";
+import { DEMO_SCENARIOS } from "./demoScenarios";
+import DemoThreadView from "./DemoThreadView";
 import { AlertCircleIcon, ArchiveStatsIcon, ArrowRightIcon, ArrowUpIcon, BrandEmblemIcon, CheckCircleIcon, ChevronRightIcon, ClockTraceIcon, CloseIcon, DiffCompareIcon, FileEditIcon, FlagIcon, FolderCodeIcon, ListSortIcon, SearchIcon, SettingsSlidersIcon, StopSquareIcon, UserAvatarIcon } from "./StudioIcons";
 
 const TERMINAL_STATUSES = new Set(["committed", "pr_created", "failed", "stalled", "cancelled", "interrupted"]);
@@ -399,6 +402,9 @@ const failureDiagnosis = {
 const TERMINAL_FAILURES = new Set(["failed", "stalled", "cancelled", "interrupted"]);
 
 function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", defaultTargetIsBuiltIn = !config?.targetRepoExplicit, activeSection: activeSectionProp, onSectionChange }) {
+  const [mode, setMode] = useState("live");
+  const modeRef = useRef("live");
+  const demoPlayback = useDemoPlayback();
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
@@ -440,15 +446,18 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const followupSubmittingRef = useRef(false);
   const manuallyClosedDiffRunRef = useRef(null);
   const eventStreamRunRef = useRef(null);
+  const eventSourceRef = useRef(null);
+  const pollTimerRef = useRef(null);
 
   useEffect(() => {
+    if (modeRef.current !== "live") return undefined;
     if (!activeRun?.id || !["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status)) return undefined;
     const started = Date.parse(activeRun.startedAt || activeRun.createdAt) || Date.now();
     const updateElapsed = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
     updateElapsed();
     const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
-  }, [activeRun?.id, activeRun?.status, activeRun?.startedAt, activeRun?.createdAt]);
+  }, [activeRun?.id, activeRun?.status, activeRun?.startedAt, activeRun?.createdAt, mode]);
 
   const updateRun = useCallback((incoming) => {
     const next = runFromResponse(incoming);
@@ -490,6 +499,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
             .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")))
           : [];
         setRuns(listedRuns);
+        if (modeRef.current !== "live") return;
         const newestPending = listedRuns.find((run) => isActiveStatus(run.status)) || null;
         if (newestPending) {
           activeRunRef.current = newestPending;
@@ -498,7 +508,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         }
       })
       .catch((requestError) => {
-        if (mounted) setLoadError(requestError.response?.data?.error || requestError.message || "Unable to load runs");
+        if (mounted && modeRef.current === "live") setLoadError(requestError.response?.data?.error || requestError.message || "Unable to load runs");
       });
     return () => { mounted = false; };
   }, []);
@@ -509,6 +519,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }, [activeRun?.id]);
 
   useEffect(() => {
+    if (mode !== "live" || modeRef.current !== "live") return undefined;
     const runId = activeRun?.id;
     if (!runId) return undefined;
     let disposed = false;
@@ -587,6 +598,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
           const afterSeq = lastEventSeqRef.current;
           const eventsUrl = `${getRunEventsUrl(runId)}${afterSeq ? `?afterSeq=${afterSeq}` : ""}`;
           source = new EventSourceImpl(eventsUrl);
+          eventSourceRef.current = source;
           EVENT_TYPES.forEach((type) => source.addEventListener(type, (message) => {
             if (!isCurrent()) return;
             const event = eventFromMessage(message);
@@ -600,6 +612,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
             source?.close?.();
             poll();
             pollTimer = window.setInterval(poll, 4000);
+            pollTimerRef.current = pollTimer;
           };
           return;
         } catch {
@@ -608,6 +621,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       }
       poll();
       pollTimer = window.setInterval(poll, 4000);
+      pollTimerRef.current = pollTimer;
     };
 
     bootstrap();
@@ -615,10 +629,13 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       disposed = true;
       source?.close?.();
       if (pollTimer) window.clearInterval(pollTimer);
+      if (eventSourceRef.current === source) eventSourceRef.current = null;
+      if (pollTimerRef.current === pollTimer) pollTimerRef.current = null;
     };
-  }, [activeRun?.id, followupStreamNonce, ingestEvent, updateRun]);
+  }, [activeRun?.id, followupStreamNonce, ingestEvent, updateRun, mode]);
 
   useLayoutEffect(() => {
+    if (mode !== "live" || modeRef.current !== "live") return undefined;
     const runId = activeRun?.id;
     if (!runId) return undefined;
     setDelivery(null);
@@ -653,7 +670,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         return undefined;
       });
     return () => { disposed = true; };
-  }, [activeRun?.id, activeRun?.status, activeRun?.approvals?.delivery?.patchHash, activeRun?.patchSummary?.patchHash, activeRun?.reviewGeneration]);
+  }, [activeRun?.id, activeRun?.status, activeRun?.approvals?.delivery?.patchHash, activeRun?.patchSummary?.patchHash, activeRun?.reviewGeneration, mode]);
 
   const changedFiles = delivery?.changedFiles || activeRun?.patchSummary?.changedFiles || [];
   const additions = delivery?.additions ?? activeRun?.patchSummary?.additions ?? 0;
@@ -708,6 +725,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
   async function submitRun(event) {
     event.preventDefault();
+    if (modeRef.current !== "live") return;
+    const generation = runGenerationRef.current;
     if (submittingRef.current || submitting || !requirement.trim()) return;
     submittingRef.current = true;
     setSubmitting(true);
@@ -722,6 +741,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         ...(selectedTargetMode === "patchboard" ? { targetKind: "patchboard" } : {}),
         ...(selectedTargetMode === "custom" ? { targetPath: targetPath.trim() } : {}),
       });
+      if (modeRef.current !== "live" || runGenerationRef.current !== generation) return;
       const newRun = runFromResponse(response);
       if (newRun?.id) {
         const codingRun = { kind: "coding_run", ...newRun };
@@ -744,6 +764,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
 
   async function submitFollowup(event) {
     event.preventDefault();
+    if (modeRef.current !== "live") return;
     const instruction = followupInstruction.trim();
     const runId = activeRun?.id;
     if (!runId || !instruction || followupSubmittingRef.current) return;
@@ -785,6 +806,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   async function approveGate(gate, decision = "approve") {
+    if (modeRef.current !== "live") return;
     if (!activeRun?.id) return;
     const runId = activeRun.id;
     const generation = runGenerationRef.current;
@@ -808,6 +830,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   async function cancelActiveRun() {
+    if (modeRef.current !== "live") return;
     if (!activeRun?.id) return;
     const runId = activeRun.id;
     const generation = runGenerationRef.current;
@@ -826,6 +849,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   async function createIsolatedCommit() {
+    if (modeRef.current !== "live") return;
     if (!activeRun?.id) return;
     const runId = activeRun.id;
     const generation = runGenerationRef.current;
@@ -845,6 +869,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   function selectRun(run) {
+    if (modeRef.current === "demo") exitDemo();
     if (activeRunRef.current?.id === run.id && activeRun) return;
     runGenerationRef.current += 1;
     setActionLoading(false);
@@ -859,6 +884,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   }
 
   function startNewRun() {
+    if (modeRef.current === "demo") exitDemo();
     runGenerationRef.current += 1;
     selectedRunIdRef.current = null;
     activeRunRef.current = null;
@@ -885,6 +911,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     { title: "列表分页与排序", requirement: "为任务列表增加分页参数以及按标题或创建时间排序" },
     { title: "统计排除归档", requirement: "汇总统计默认排除已归档任务，并单独返回归档计数" },
   ];
+  const demoPresets = DEMO_SCENARIOS.map((scenario) => ({ id: scenario.id, label: scenario.title }));
 
   const stages = ["探索", "计划", "修改", "验证"];
   const terminalFailure = TERMINAL_FAILURES.has(activeRun?.status);
@@ -911,6 +938,30 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
     .map((target) => typeof target === "string" ? { label: target, path: target } : target)
     .filter((target) => target && (target.path || target.targetPath || target.targetRepoPath || target.repoPath || target.id))
     .filter((target) => !target.builtIn && target.id !== "patchboard" && target.path !== "builtin:patchboard");
+
+  function enterDemo(scenarioId) {
+    modeRef.current = "demo";
+    setMode("demo");
+    runGenerationRef.current += 1;
+    eventSourceRef.current?.close?.();
+    eventSourceRef.current = null;
+    if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+    pollTimerRef.current = null;
+    composerVoice.abort?.();
+    followupVoice.abort?.();
+    demoPlayback.startScenario(scenarioId);
+  }
+
+  function exitDemo() {
+    demoPlayback.exit();
+    modeRef.current = "live";
+    setMode("live");
+    runGenerationRef.current += 1;
+  }
+
+  useEffect(() => {
+    if (activeSection === "eval" && modeRef.current === "demo") exitDemo();
+  }, [activeSection]);
 
   useEffect(() => {
     manuallyClosedDiffRunRef.current = null;
@@ -968,7 +1019,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
       {standalone && (
         <nav className="workbench-section-nav" role="tablist" aria-label="工作区">
           {[["runs", "任务"], ["eval", "评测"]].map(([value, label]) => (
-            <button key={value} type="button" role="tab" aria-selected={activeSection === value} className={activeSection === value ? "studio-section-tab active" : "studio-section-tab"} onClick={() => setActiveSection(value)}>{label}</button>
+            <button key={value} type="button" role="tab" aria-selected={activeSection === value} className={activeSection === value ? "studio-section-tab active" : "studio-section-tab"} onClick={() => { if (value === "eval" && modeRef.current === "demo") exitDemo(); setActiveSection(value); }}>{label}</button>
           ))}
         </nav>
       )}
@@ -979,6 +1030,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
         <div className={`coding-workbench-grid${activeRun && diffDrawerOpen ? " coding-workbench-grid--with-diff" : ""}`}>
           <aside className="workbench-left-rail" aria-label="任务历史">
             <button className="new-run-button" type="button" onClick={startNewRun}>+ 新建任务</button>
+            <div className="rail-demo-group" aria-label="评委演示"><strong>评委演示</strong>{demoPresets.map((preset) => <button type="button" key={preset.id} className={mode === "demo" && demoPlayback.scenario?.id === preset.id ? "active" : ""} aria-pressed={mode === "demo" && demoPlayback.scenario?.id === preset.id} onClick={() => enterDemo(preset.id)}>{preset.label}</button>)}</div>
             <div className="run-history-heading">历史任务</div>
             {runs.length === 0 ? (
               <p className="rail-empty">暂无历史任务</p>
@@ -1004,7 +1056,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
             )}
           </aside>
 
-          {activeRun ? (
+          {mode === "demo" ? <DemoThreadView scenario={demoPlayback.scenario} snapshot={demoPlayback.projection} playback={demoPlayback} onExit={exitDemo} groupActions={groupThreadActions} /> : activeRun ? (
             <>
               <section className="codex-thread" aria-label="任务工作区">
                 <header className="codex-thread-header">
@@ -1217,6 +1269,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                   </div>
                   {composerVoice.error && <div className="voice-error" role="status"><span>{composerVoice.error}</span><button type="button" aria-label="关闭语音提示" onClick={composerVoice.clearError}>×</button></div>}
                 </form>
+                <section className="demo-preset-strip" aria-label="评委演示预设"><header><strong>评委演示（离线预制，不耗额度）</strong><span>三段可交互预设回放</span></header><div>{demoPresets.map((preset) => <button className="demo-preset-button" type="button" key={preset.id} onClick={() => enterDemo(preset.id)}>{preset.label}{preset.id === "demo-bugfix" ? <small>（搜索忽略大小写）</small> : preset.id === "demo-cross-stack" ? <small>（新增优先级 + 自动修复）</small> : <small>（范围约定 + 二轮追问）</small>}</button>)}</div></section>
                 {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
                 <div className="starter-examples" aria-label="任务示例">
                   {starterExamples.map((example) => (
