@@ -145,23 +145,11 @@ function resultCount(result, key, fallbackKey) {
   return result?.[key] ?? result?.usage?.[fallbackKey] ?? 0;
 }
 
-function ReportIdentity({ report, index }) {
-  if (!report) return <p className="eval-empty">No saved evaluation reports are available.</p>;
-  return (
-    <dl className="eval-report-meta">
-      <div><dt>Report</dt><dd title={reportFilename(report, index)}>{reportFilename(report, index)}</dd></div>
-      <div><dt>Mode</dt><dd><span className={`eval-mode-badge eval-mode-badge--${reportMode(report)}`}>mode: {reportMode(report)}</span></dd></div>
-      <div><dt>Model</dt><dd>{report.model || report.metrics?.model || "—"}</dd></div>
-      <div><dt>Timestamp</dt><dd>{reportTimestamp(report)}</dd></div>
-    </dl>
-  );
-}
-
 function AblationComparison({ comparison }) {
   return (
     <section className="eval-section" aria-labelledby="eval-ablation-title">
-      <div className="eval-section-heading"><h3 id="eval-ablation-title">3-arm ablation comparison</h3></div>
-      <div className="eval-table-scroll" role="region" aria-label="Ablation comparison table" tabIndex="0">
+      <div className="eval-section-heading"><h3 id="eval-ablation-title">三组方案对比</h3></div>
+      <div className="eval-table-scroll" role="region" aria-label="方案对比表" tabIndex="0">
         <table className="eval-table eval-ablation-table">
           <thead><tr>
             <th scope="col">Arm</th><th scope="col">Pass@1</th><th scope="col">pass^k</th>
@@ -197,15 +185,15 @@ function SuiteSummary({ report }) {
   const metrics = report.metrics || {};
   return (
     <section className="eval-section" aria-labelledby="eval-suite-title">
-      <div className="eval-section-heading"><h3 id="eval-suite-title">Suite summary</h3></div>
+      <div className="eval-section-heading"><h3 id="eval-suite-title">评测汇总</h3></div>
       <dl className="eval-suite-strip">
-        <div><dt>Mode</dt><dd><span className={`eval-mode-badge eval-mode-badge--${reportMode(report)}`}>{reportMode(report)}</span></dd></div>
-        <div><dt>Model</dt><dd>{report.model || metrics.model || "—"}</dd></div>
-        <div><dt>Pass@1</dt><dd>{rate(ratioValue(metrics.passAt1))}</dd></div>
-        <div><dt>First-patch</dt><dd>{rate(metrics.firstPatchPassRate)}</dd></div>
-        <div><dt>Repair triggered / succeeded</dt><dd>{count(metrics.repairTriggeredCount)} / {count(metrics.repairSuccessCount)}</dd></div>
-        <div><dt>Median latency</dt><dd>{count(metrics.medianLatencyMs)} ms</dd></div>
-        <div><dt>Total / cached tokens</dt><dd>{count(metrics.totalTokens)} / {count(metrics.cachedTokens)}</dd></div>
+        <div><dt>运行模式</dt><dd><span className={`eval-mode-badge eval-mode-badge--${reportMode(report)}`}>{reportMode(report)}</span></dd></div>
+        <div><dt>模型</dt><dd>{report.model || metrics.model || "—"}</dd></div>
+        <div><dt>首次通过率</dt><dd>{rate(ratioValue(metrics.passAt1))}</dd></div>
+        <div><dt>首轮变更通过率</dt><dd>{rate(metrics.firstPatchPassRate)}</dd></div>
+        <div><dt>触发 / 修复成功</dt><dd>{count(metrics.repairTriggeredCount)} / {count(metrics.repairSuccessCount)}</dd></div>
+        <div><dt>中位耗时</dt><dd>{count(metrics.medianLatencyMs)} ms</dd></div>
+        <div><dt>总 / 缓存 Token</dt><dd>{count(metrics.totalTokens)} / {count(metrics.cachedTokens)}</dd></div>
       </dl>
     </section>
   );
@@ -274,17 +262,16 @@ function EvalDashboardPanel() {
   }, [reportResults]);
 
   return (
-    <section className="eval-dashboard" aria-label="Evaluation dashboard">
+    <section className="eval-dashboard" aria-label="基准评测">
       <header className="eval-report-header">
         <div className="eval-report-title">
-          <p className="pane-kicker">Patchboard benchmark</p>
-          <h2>Evaluation reports</h2>
+          <h2>基准评测</h2>
         </div>
         <div className="eval-report-controls">
-          <label htmlFor="eval-report-selector">Saved report</label>
+          <label htmlFor="eval-report-selector">评测报告</label>
           <select
             id="eval-report-selector"
-            aria-label="Evaluation report"
+            aria-label="评测报告"
             value={selectedReportId}
             disabled={reports.length === 0}
             onChange={(event) => {
@@ -297,25 +284,22 @@ function EvalDashboardPanel() {
               <option key={`${reportIdentity(report, index)}-${index}`} value={reportIdentity(report, index)}>
                 {reportFilename(report, index)}
               </option>
-            )) : <option value={0}>No saved reports</option>}
+            )) : <option value="">暂无评测报告</option>}
           </select>
           <button className="button button-secondary eval-refresh" type="button" onClick={loadData} disabled={loading}>
-            {loading ? "Refreshing…" : "Refresh"}
+            {loading ? "刷新中…" : "刷新"}
           </button>
+          {arms.length > 0 && (
+            <label className="eval-arm-control" htmlFor="eval-arm-selector">方案
+              <select id="eval-arm-selector" aria-label="方案" value={activeArm} onChange={(event) => setSelectedArm(event.target.value)}>
+                {arms.map((arm) => <option key={arm} value={arm}>{arm}</option>)}
+              </select>
+            </label>
+          )}
         </div>
       </header>
 
       {loadError && <p className="eval-load-error" role="status">{loadError}</p>}
-      <ReportIdentity report={selectedReport} index={selectedIndex} />
-
-      {arms.length > 0 && (
-        <div className="eval-arm-selector">
-          <label htmlFor="eval-arm-selector">Ablation arm</label>
-          <select id="eval-arm-selector" aria-label="Ablation arm" value={activeArm} onChange={(event) => setSelectedArm(event.target.value)}>
-            {arms.map((arm) => <option key={arm} value={arm}>{arm}</option>)}
-          </select>
-        </div>
-      )}
 
       {selectedReport?.runner === "ablationRunner" && Array.isArray(selectedReport.comparison) && (
         <AblationComparison comparison={selectedReport.comparison} />
@@ -324,16 +308,16 @@ function EvalDashboardPanel() {
 
       <section className="eval-section" aria-labelledby="eval-matrix-title">
         <div className="eval-section-heading">
-          <div><p className="pane-kicker">Benchmark results</p><h3 id="eval-matrix-title">8-task Patchboard benchmark matrix</h3></div>
-          <span className="eval-task-count">{count(tasks.length)} tasks</span>
+          <div><h3 id="eval-matrix-title">基准任务结果</h3><p className="eval-selected-report">{selectedReport ? reportFilename(selectedReport, selectedIndex) + " · " + reportMode(selectedReport) + " · " + (selectedReport.model || selectedReport.metrics?.model || "—") + " · " + reportTimestamp(selectedReport) : "暂无评测报告"}</p></div>
+          <span className="eval-task-count">{count(tasks.length)} 个任务</span>
         </div>
         {tasks.length ? (
-          <div className="eval-table-scroll" role="region" aria-label="Patchboard task matrix" tabIndex="0">
+          <div className="eval-table-scroll" role="region" aria-label="基准任务结果" tabIndex="0">
             <table className="eval-table eval-task-table">
               <thead><tr>
-                <th scope="col">Task</th><th scope="col">Title</th><th scope="col">Difficulty</th><th scope="col">Category</th>
-                <th scope="col">Status</th><th scope="col">Public regression</th><th scope="col">Hidden acceptance</th>
-                <th scope="col">Turns / Tools</th><th scope="col">Tokens</th><th scope="col">Duration</th>
+                <th scope="col">任务</th><th scope="col">标题</th><th scope="col">难度</th><th scope="col">类别</th>
+                <th scope="col">结果</th><th scope="col">公开回归</th><th scope="col">隐藏验收</th>
+                <th scope="col">轮次 / 工具</th><th scope="col">Token</th><th scope="col">耗时</th>
               </tr></thead>
               <tbody>
                 {tasks.map((task) => {
@@ -363,7 +347,7 @@ function EvalDashboardPanel() {
             </table>
           </div>
         ) : (
-          <p className="eval-empty">The benchmark task list is not available.</p>
+          <p className="eval-empty">暂无基准任务</p>
         )}
       </section>
     </section>

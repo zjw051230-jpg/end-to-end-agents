@@ -58,6 +58,7 @@ function getModelLabel(config) {
 function App() {
   const [config, setConfig] = useState(null);
   const [workspaceView, setWorkspaceView] = useState(null);
+  const [studioSection, setStudioSection] = useState("runs");
   const [requirement, setRequirement] = useState(defaultRequirement);
   const [taskMode, setTaskMode] = useState(TASK_MODES.SOFTWARE_DELIVERY);
   const [currentProductPageId, setCurrentProductPageId] = useState(getDefaultSoftwareDeliveryPage().id);
@@ -272,37 +273,44 @@ function App() {
 
   return (
     <div className="app-frame">
-      <header className="app-topbar">
+      <header className={`app-topbar${activeWorkspaceView === "autonomous" ? " app-topbar--studio" : ""}`}>
         <div className="app-brand" aria-label="End-to-End Agents">
           <span className="brand-mark" aria-hidden="true">E</span>
           <strong>End-to-End Agents</strong>
         </div>
+        {activeWorkspaceView === "autonomous" && (
+          <nav className="studio-section-nav" role="tablist" aria-label="工作区">
+            {[["runs", "任务"], ["eval", "评测"]].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                aria-selected={studioSection === value}
+                className={studioSection === value ? "studio-section-tab active" : "studio-section-tab"}
+                onClick={() => setStudioSection(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        )}
         <div className="topbar-context" aria-label="Current target and model">
-          <span className="context-badge" title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config)}</span>
-          <span className="context-model">{getModelLabel(config)}</span>
+          <span title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config)}</span>
+          <span aria-hidden="true">·</span>
+          <span>{getModelLabel(config)}</span>
         </div>
-        <nav className="workspace-switcher" role="group" aria-label="Workspace view">
-          <button
-            type="button"
-            aria-pressed={activeWorkspaceView === "autonomous"}
-            className={activeWorkspaceView === "autonomous" ? "workspace-switch active" : "workspace-switch"}
-            onClick={() => setWorkspaceView("autonomous")}
-          >
-            Autonomous Agent
-          </button>
-          <button
-            type="button"
-            aria-pressed={activeWorkspaceView === "legacy"}
-            className={activeWorkspaceView === "legacy" ? "workspace-switch active" : "workspace-switch"}
-            onClick={() => setWorkspaceView("legacy")}
-          >
-            Legacy Workbench
-          </button>
-        </nav>
+        <button
+          type="button"
+          aria-label={activeWorkspaceView === "autonomous" ? "Legacy Workbench" : "Autonomous Agent"}
+          className="workspace-mode-toggle"
+          onClick={() => setWorkspaceView(activeWorkspaceView === "autonomous" ? "legacy" : "autonomous")}
+        >
+          {activeWorkspaceView === "autonomous" ? "旧版工作台" : "返回新版"}
+        </button>
       </header>
 
       {activeWorkspaceView === "autonomous" ? (
-        <CodingRunWorkbench config={config} />
+        <CodingRunWorkbench config={config} activeSection={studioSection} onSectionChange={setStudioSection} />
       ) : (
         <main className="mission-shell">
           <section className="mission-hero">

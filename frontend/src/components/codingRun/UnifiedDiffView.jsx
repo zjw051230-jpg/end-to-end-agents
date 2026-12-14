@@ -189,17 +189,18 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
   const visibleSections = sections.filter((section) => !selectedPath || section.path === selectedPath);
 
   return (
-    <section className="diff-view" aria-label={viewMode === "unified" ? "Unified diff" : "Split diff"}>
+    <section className="diff-view" aria-label="代码差异">
       <div className="diff-toolbar">
-        <div className="diff-file-filters" role="group" aria-label="Changed file filters">
+        <div className="diff-file-filters" role="group" aria-label="文件筛选">
           {files.length > 0 && (
             <button
               type="button"
               className={!selectedPath ? "diff-filter active" : "diff-filter"}
+              aria-label="全部文件"
               aria-pressed={!selectedPath}
               onClick={() => setSelectedPath("")}
             >
-              All files
+              全部文件
             </button>
           )}
           {files.map((file) => (
@@ -207,6 +208,7 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
               key={file.path}
               type="button"
               className={selectedPath === file.path ? "diff-filter active" : "diff-filter"}
+              aria-label={file.path}
               aria-pressed={selectedPath === file.path}
               onClick={() => setSelectedPath(file.path)}
               title={file.path}
@@ -218,12 +220,13 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
           ))}
         </div>
         <div className="diff-header-actions">
-          <div className="diff-view-toggle" role="tablist" aria-label="Diff view">
-            {[["unified", "Unified"], ["split", "Split"]].map(([value, label]) => (
+          <div className="diff-view-toggle" role="tablist" aria-label="差异视图">
+            {[["unified", "统一"], ["split", "双栏"]].map(([value, label]) => (
               <button
                 key={value}
                 type="button"
                 role="tab"
+                aria-label={value === "unified" ? "统一视图" : "双栏视图"}
                 aria-selected={viewMode === value}
                 className={viewMode === value ? "diff-view-option active" : "diff-view-option"}
                 onClick={() => setViewMode(value)}
@@ -241,11 +244,11 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
       </div>
 
       {visibleSections.length === 0 || visibleSections.every((section) => section.lines.length === 0) ? (
-        <p className="diff-empty">No changes are available yet.</p>
+        <p className="diff-empty">暂无代码变更</p>
       ) : (
         <div className="diff-sections">
           {visibleSections.map((section) => (
-            <section className="diff-file" key={section.path} aria-label={`Diff for ${section.path}`}>
+            <section className="diff-file" key={section.path} aria-label={`文件差异：${section.path}`}>
               <h4>{section.path}</h4>
               {viewMode === "unified" ? (
                 <pre className="diff-code">
@@ -260,8 +263,8 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
                 <div className="diff-split-scroll" role="table" aria-label={`Split diff for ${section.path}`}>
                   <div className="diff-split-table">
                     <div className="diff-split-head" role="row">
-                      <div role="columnheader">Old</div>
-                      <div role="columnheader">New</div>
+                      <div role="columnheader">旧版本</div>
+                      <div role="columnheader">新版本</div>
                     </div>
                     {parseSplitRows(section.typedLines).map((row, index) => {
                       if (row.type === "hunk" || row.type === "meta" || row.type === "no_newline") {

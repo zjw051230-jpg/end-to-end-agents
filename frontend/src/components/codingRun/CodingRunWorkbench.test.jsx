@@ -90,6 +90,44 @@ describe("CodingRunWorkbench", () => {
     deliveryCommit.mockResolvedValue({ task: createRun({ status: "committed" }), delivery: { status: "committed" } });
   });
 
+  test("opens the Focus Composer with four starter cards and expandable run settings", async () => {
+    render(<CodingRunWorkbench />);
+
+    expect(screen.getByRole("region", { name: "新建任务" })).toBeTruthy();
+    const requirement = screen.getByLabelText("Autonomous requirement");
+    const examples = [
+      ["搜索忽略大小写", "让 Issue 标题搜索不区分大小写，并补充单元测试"],
+      ["新增任务优先级", "在表单、接口和列表中支持 low / medium / high 优先级"],
+      ["列表分页与排序", "为任务列表增加分页参数以及按标题或创建时间排序"],
+      ["统计排除归档", "汇总统计默认排除已归档任务，并单独返回归档计数"],
+    ];
+    expect(screen.getByLabelText("任务示例").querySelectorAll("button")).toHaveLength(4);
+    examples.forEach(([title, text]) => {
+      fireEvent.click(screen.getByRole("button", { name: title }));
+      expect(requirement.value).toBe(text);
+    });
+
+    const settingsButton = screen.getByRole("button", { name: /运行设置/ });
+    expect(settingsButton.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByLabelText("目标仓库")).toBeNull();
+    fireEvent.click(settingsButton);
+    expect(settingsButton.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByLabelText("目标仓库")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "执行前确认计划" }).checked).toBe(true);
+    expect(screen.getByRole("checkbox", { name: "提交前确认变更" }).checked).toBe(true);
+  });
+
+  test("returns to the Focus Composer with + 新建任务 from an active run", async () => {
+    fetchTasks.mockResolvedValue({ tasks: [createRun()] });
+    fetchTask.mockResolvedValue({ task: createRun() });
+    render(<CodingRunWorkbench />);
+
+    expect(await screen.findByRole("region", { name: "任务工作区" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "+ 新建任务" }));
+    expect(screen.getByRole("region", { name: "新建任务" })).toBeTruthy();
+    expect(screen.getByLabelText("Autonomous requirement").value).toBe("");
+  });
+
   test("rehydrates a persisted plan approval and approves the plan gate", async () => {
     const run = createRun();
     fetchTasks.mockResolvedValue({ tasks: [run] });
@@ -97,17 +135,17 @@ describe("CodingRunWorkbench", () => {
 
     render(<CodingRunWorkbench config={{ targetRepoPath: "/workspace/demo" }} />);
 
-    expect(await screen.findByText("Plan approval needed")).toBeTruthy();
+    expect(await screen.findByRole("status", { name: "计划待确认" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Update the delivery summary view." })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Approve Plan" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Approve Plan" }));
+    expect(screen.getByRole("button", { name: "批准并执行" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "批准并执行" }));
 
     await waitFor(() => {
       expect(approveRunGate).toHaveBeenCalledWith("run-001", { gate: "plan", decision: "approve" });
     });
   });
 
-  test("submits an autonomous run and streams events into activity and telemetry", async () => {
+  test("submits an autonomous run and streams events into activity and run usage", async () => {
     const Source = MockEventSource();
     vi.stubGlobal("EventSource", Source);
     const run = createRun({ id: "run-live", status: "running", plan: null });
@@ -116,7 +154,7 @@ describe("CodingRunWorkbench", () => {
 
     render(<CodingRunWorkbench />);
     fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "Add a concise task summary" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start Autonomous Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "开始执行" }));
 
     await waitFor(() => {
       expect(submitAutonomousRun).toHaveBeenCalledWith({
@@ -144,10 +182,10 @@ describe("CodingRunWorkbench", () => {
     });
 
     expect(await screen.findByText("search_files · Found two matching components")).toBeTruthy();
-    const telemetry = screen.getByRole("region", { name: "Telemetry" });
-    expect(within(telemetry).getByText("Tool calls").parentElement.textContent).toContain("1");
-    expect(within(telemetry).getByText("Total tokens").parentElement.textContent).toContain("640");
-    expect(within(telemetry).getByText("Cached tokens").parentElement.textContent).toContain("120");
+    fireEvent.click(screen.getByRole("tab", { name: "验证与耗时" }));
+    const usage = screen.getByRole("region", { name: "运行耗时与用量" });
+    expect(within(usage).getByText("总 Token").parentElement.textContent).toContain("640");
+    expect(within(usage).getByText("总耗时").parentElement.textContent).toContain("800 ms");
   });
 
   test("renders a unified diff, verification receipt, and terminal output", async () => {
@@ -186,12 +224,12 @@ describe("CodingRunWorkbench", () => {
     } });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Changes" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^代码变更/ }));
     expect(await screen.findByText("-const label = 'Old';")).toBeTruthy();
     expect(screen.getByText("+const label = 'Ready';")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Verify & Logs" }));
-    expect(screen.getByRole("heading", { name: "Verification receipt" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "验证与耗时" }));
+    expect(screen.getByRole("heading", { name: "验证结果" })).toBeTruthy();
     expect(screen.getByText("full")).toBeTruthy();
     expect(screen.getByText("12 tests passed")).toBeTruthy();
     expect(screen.getByText("warning: one snapshot was updated")).toBeTruthy();
@@ -232,7 +270,7 @@ describe("CodingRunWorkbench", () => {
     });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("button", { name: "Approve Delivery" }));
+    fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
 
     await waitFor(() => {
       expect(approveRunGate).toHaveBeenCalledWith("run-delivery", {
@@ -241,17 +279,16 @@ describe("CodingRunWorkbench", () => {
         expectedPatchHash: patchHash,
       });
     });
-    const createCommitButton = await screen.findByRole("button", { name: "Create Isolated Commit" });
-    await waitFor(() => expect(createCommitButton.disabled).toBe(false));
-    fireEvent.click(createCommitButton);
+    await waitFor(() => expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "提交到隔离分支" }));
 
     await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("run-delivery"));
-    await waitFor(() => expect(within(screen.getByLabelText("Delivery actions")).getByText(`Committed ${commitHash.slice(0, 8)}`)).toBeTruthy());
-    expect(screen.getByText("Remote Push/PR disabled in sandbox")).toBeTruthy();
+    await waitFor(() => expect(screen.getByLabelText("Delivery actions").textContent).toContain(commitHash));
+    expect(screen.getByLabelText("Delivery actions").textContent).toContain("远程推送和 PR 已禁用");
     expect(deliveryCommit).toHaveBeenCalledWith("run-delivery");
   });
 
-  test("cancels an active run from the delivery dock", async () => {
+  test("cancels an active run from the run header", async () => {
     const run = createRun({ id: "run-active", status: "running", plan: null });
     fetchTasks.mockResolvedValue({ tasks: [run] });
     fetchTask.mockResolvedValue({ task: run });
@@ -259,12 +296,12 @@ describe("CodingRunWorkbench", () => {
     cancelRun.mockResolvedValue({ run: cancelledRun });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel Run" }));
+    fireEvent.click(await screen.findByRole("button", { name: "停止运行" }));
 
     await waitFor(() => {
       expect(cancelRun).toHaveBeenCalledWith("run-active", "Cancelled from the delivery workbench");
     });
-    await waitFor(() => expect(within(screen.getByLabelText("Delivery actions")).getByText("Cancelled")).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText("已取消").length).toBeGreaterThan(0));
   });
 
   test("does not offer commit after cancellation even when delivery was approved", async () => {
@@ -272,18 +309,20 @@ describe("CodingRunWorkbench", () => {
     fetchTasks.mockResolvedValue({ tasks: [run] });
     fetchTask.mockResolvedValue({ task: run });
     render(<CodingRunWorkbench />);
-    await screen.findByText("Cancelled", { selector: "strong" });
-    expect(screen.queryByRole("button", { name: "Create Isolated Commit" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Approve Delivery" })).toBeNull();
+    expect((await screen.findAllByText("已取消")).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "提交到隔离分支" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "批准提交" })).toBeNull();
   });
 
   test("leaves target path blank and omits it from default autonomous submits", async () => {
     submitAutonomousRun.mockResolvedValue({ run: createRun({ id: "default-target", status: "running" }) });
     render(<CodingRunWorkbench config={{ repoPath: "/legacy/repository" }} />);
-    expect(screen.getByLabelText("Target repository").value).toBe("");
-    expect(screen.getByLabelText("Target repository").placeholder).toBe("Built-in Patchboard (default)");
+    expect(screen.queryByLabelText("目标仓库")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /运行设置/ }));
+    expect(screen.getByLabelText("目标仓库").value).toBe("");
+    expect(screen.getByLabelText("目标仓库").placeholder).toBe("内置 Patchboard（默认）");
     fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "Use built in target" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start Autonomous Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "开始执行" }));
     await waitFor(() => expect(submitAutonomousRun).toHaveBeenCalledWith({ requirement: "Use built in target", requirePlanApproval: true, requireDeliveryApproval: true }));
   });
 
@@ -297,7 +336,7 @@ describe("CodingRunWorkbench", () => {
     await waitFor(() => expect(Source.sources.length).toBe(1));
     act(() => Source.sources[0].emit("approval.rejected", { seq: 1, type: "approval.rejected", payload: { gate: "delivery" } }));
     expect(Source.sources[0].closed).toBe(true);
-    expect(await screen.findByText("Cancelled", { selector: "strong" })).toBeTruthy();
+    expect((await screen.findAllByText("已取消")).length).toBeGreaterThan(0);
   });
 
   test("applies history events newer than the snapshot watermark before opening SSE", async () => {
@@ -311,10 +350,10 @@ describe("CodingRunWorkbench", () => {
       { seq: 5, type: "approval.requested", payload: { gate: "delivery", patchHash: "new-patch" } },
     ] });
     render(<CodingRunWorkbench />);
-    expect(await screen.findByText("Delivery approval needed")).toBeTruthy();
+    expect(await screen.findByRole("status", { name: "提交待确认" })).toBeTruthy();
     await waitFor(() => expect(Source.sources.length).toBe(1));
     expect(Source.sources[0].url).toContain("afterSeq=5");
-    expect(screen.getByText("patch new-patc")).toBeTruthy();
+    expect(screen.getByRole("status", { name: "提交待确认" })).toBeTruthy();
   });
 
   test("does not open SSE when newer bootstrap history already finishes the run", async () => {
@@ -328,8 +367,8 @@ describe("CodingRunWorkbench", () => {
       { seq: 10, type: "run.cancelled", payload: { reason: "cancelled from history" } },
     ] });
     render(<CodingRunWorkbench />);
-    expect(await screen.findByText("Cancelled", { selector: "strong" })).toBeTruthy();
-    expect(screen.getByText("Delivery approval requested")).toBeTruthy();
+    expect((await screen.findAllByText("已取消")).length).toBeGreaterThan(0);
+    expect(screen.getByText("等待确认提交")).toBeTruthy();
     expect(Source.sources).toHaveLength(0);
   });
 
@@ -342,12 +381,13 @@ describe("CodingRunWorkbench", () => {
     deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: "hash-old", checklist: { ready: true }, canCommit: true } });
     deliveryCommit.mockImplementation(() => new Promise((resolve) => { resolveCommit = resolve; }));
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("button", { name: "Create Isolated Commit" }));
-    fireEvent.click(screen.getByRole("button", { name: /run-new/ }));
-    await waitFor(() => expect(screen.getByLabelText("Delivery actions").textContent).toContain("Failed"));
+    fireEvent.click(await screen.findByRole("button", { name: "提交到隔离分支" }));
+    const otherRunButton = screen.getByRole("button", { name: "选择任务：Add a compact delivery summary，失败" });
+    fireEvent.click(otherRunButton);
+    await waitFor(() => expect(otherRunButton.className).toContain("selected"));
     await act(async () => resolveCommit({ task: createRun({ id: "run-old", status: "committed", delivery: { commitHash: "stale-commit" } }), delivery: { commitHash: "stale-commit" } }));
-    expect(screen.getByLabelText("Delivery actions").textContent).toContain("Failed");
-    expect(screen.getByLabelText("Delivery actions").textContent).not.toContain("stale-commit");
+    expect(otherRunButton.className).toContain("selected");
+    expect(screen.queryByText(/stale-commit/)).toBeNull();
   });
 
   test("approves and commits a verified patch without a previous delivery approval", async () => {
@@ -358,9 +398,9 @@ describe("CodingRunWorkbench", () => {
     deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: patchHash, checklist: { ready: true }, canCommit: true } });
     approveRunGate.mockResolvedValue({ run: createRun({ ...run, approvals: { delivery: { patchHash } } }) });
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("button", { name: "Approve Delivery" }));
+    fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
     await waitFor(() => expect(approveRunGate).toHaveBeenCalledWith("verified-unapproved", { gate: "delivery", decision: "approve", expectedPatchHash: patchHash }));
-    fireEvent.click(await screen.findByRole("button", { name: "Create Isolated Commit" }));
+    fireEvent.click(await screen.findByRole("button", { name: "提交到隔离分支" }));
     await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("verified-unapproved"));
   });
 
@@ -383,13 +423,13 @@ describe("CodingRunWorkbench", () => {
     deliveryPreview.mockResolvedValue({ delivery: { patchText, changedFiles: ["src/summary.js"], additions: 1, deletions: 1 } });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Changes" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^代码变更/ }));
     expect(await screen.findByText("-const label = 'Old';")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+    fireEvent.click(screen.getByRole("tab", { name: "双栏视图" }));
 
     const split = screen.getByRole("table", { name: "Split diff for src/summary.js" });
-    expect(within(split).getByRole("columnheader", { name: "Old" })).toBeTruthy();
-    expect(within(split).getByRole("columnheader", { name: "New" })).toBeTruthy();
+    expect(within(split).getByRole("columnheader", { name: "旧版本" })).toBeTruthy();
+    expect(within(split).getByRole("columnheader", { name: "新版本" })).toBeTruthy();
     const oldText = within(split).getByText("const label = 'Old';");
     const newText = within(split).getByText("const label = 'New';");
     expect(oldText.closest("[role=row]").textContent).toContain("11");
@@ -421,16 +461,15 @@ describe("CodingRunWorkbench", () => {
     fetchTask.mockResolvedValue({ task: run });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Trace" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "验证与耗时" }));
 
-    expect(screen.getByRole("heading", { name: "Cost & Context Efficiency Summary" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "运行用量" })).toBeTruthy();
     expect(screen.getByText("37.5%")).toBeTruthy();
-    expect(screen.getByText("Explore")).toBeTruthy();
-    expect(screen.getByText("Coding")).toBeTruthy();
-    expect(screen.getByText("2 compacted")).toBeTruthy();
-    expect(screen.getByText("860 chars saved")).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Execution Span Waterfall" })).toBeTruthy();
-    expect(screen.getByText("Model turn")).toBeTruthy();
+    expect(screen.getAllByText("探索").length).toBeGreaterThan(0);
+    expect(screen.getByText("探索 / 编码")).toBeTruthy();
+    expect(screen.getByText((_, node) => node.classList?.contains("trace-compaction-note"))).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "调用耗时瀑布图" })).toBeTruthy();
+    expect(screen.getByText("模型")).toBeTruthy();
     expect(screen.getByText("Searched issue service")).toBeTruthy();
     expect(screen.getAllByText("930").length).toBeGreaterThan(0);
   });
@@ -485,23 +524,23 @@ describe("CodingRunWorkbench", () => {
     fetchEvalReports.mockResolvedValue({ reports: [liveReport, scriptedReport], latest: liveReport });
 
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Eval" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "评测" }));
 
-    expect(await screen.findByRole("heading", { name: "3-arm ablation comparison" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "三组方案对比" })).toBeTruthy();
     expect(fetchEvalTasks).toHaveBeenCalled();
     expect(fetchEvalReports).toHaveBeenCalled();
-    expect(screen.getAllByText("eval-ablation-live.json")).toHaveLength(2);
-    expect(screen.getByText("mode: live")).toBeTruthy();
+    expect(screen.getByRole("option", { name: "eval-ablation-live.json" })).toBeTruthy();
+    expect(screen.getByText(/eval-ablation-live\.json · .*live.*model-live/)).toBeTruthy();
     expect(screen.getAllByText("single-shot").length).toBeGreaterThan(1);
     expect(screen.getAllByText("search-edit").length).toBeGreaterThan(1);
     expect(screen.getAllByText("full-repair").length).toBeGreaterThan(1);
-    const matrix = screen.getByRole("region", { name: "Patchboard task matrix" });
+    const matrix = screen.getAllByRole("region", { name: "基准任务结果" }).find((region) => region.querySelector("table"));
     taskIds.forEach((id) => expect(within(matrix).getByText(id)).toBeTruthy());
     expect(within(matrix).getAllByText("PASS")).toHaveLength(3);
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Evaluation report" }), { target: { value: "eval-suite-scripted.json" } });
-    expect(await screen.findByText("mode: scripted")).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Suite summary" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "评测报告" }), { target: { value: "eval-suite-scripted.json" } });
+    expect((await screen.findAllByText("scripted-mock")).length).toBeGreaterThan(0);
+    expect(screen.getByRole("heading", { name: "评测汇总" })).toBeTruthy();
   });
 
   test("F11 keeps source lines beginning with double plus and minus in split diffs and counts", () => {
@@ -516,7 +555,7 @@ describe("CodingRunWorkbench", () => {
       "+++counter;",
     ].join("\n");
     const { container } = render(<UnifiedDiffView patchText={patch} changedFiles={["src/counter.js"]} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+    fireEvent.click(screen.getByRole("tab", { name: "双栏视图" }));
 
     const fileFilter = screen.getByRole("button", { name: /src\/counter\.js/ });
     expect(within(fileFilter).getByText("+2")).toBeTruthy();
@@ -535,7 +574,7 @@ describe("CodingRunWorkbench", () => {
     expect(container.querySelector(".diff-line--deletion .diff-line-content")?.textContent).toBe("--- bar");
     expect(container.querySelector(".diff-line--addition .diff-line-content")?.textContent).toBe("+++ foo");
     expect([...container.querySelectorAll(".diff-line--meta .diff-line-content")].some((node) => node.textContent === "\\ No newline at end of file")).toBe(true);
-    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+    fireEvent.click(screen.getByRole("tab", { name: "双栏视图" }));
     const rows = [...container.querySelectorAll(".diff-split-table [role='row']")];
     const changeIndex = rows.findIndex((row) => row.classList.contains("diff-split-row") && row.textContent.includes("bar") && row.textContent.includes("foo"));
     const markerIndex = rows.findIndex((row) => row.textContent.includes("No newline at end of file"));
@@ -567,8 +606,8 @@ describe("CodingRunWorkbench", () => {
     }] });
     render(<EvalDashboardPanel />);
 
-    const matrix = await screen.findByRole("region", { name: "Patchboard task matrix" });
-    expect(screen.getByRole("combobox", { name: "Ablation arm" }).value).toBe("search-edit");
+    const matrix = await screen.findByRole("region", { name: "基准任务结果" });
+    expect(screen.getByRole("combobox", { name: "方案" }).value).toBe("search-edit");
     expect(within(matrix).getByText("FAIL (1/2)")).toBeTruthy();
     expect(within(matrix).queryByText("PASS")).toBeNull();
     expect(within(matrix).queryByText("Not run")).toBeNull();
@@ -587,8 +626,8 @@ describe("CodingRunWorkbench", () => {
     }] });
     render(<EvalDashboardPanel />);
 
-    const matrix = await screen.findByRole("region", { name: "Patchboard task matrix" });
-    const armSelector = screen.getByRole("combobox", { name: "Ablation arm" });
+    const matrix = await screen.findByRole("region", { name: "基准任务结果" });
+    const armSelector = screen.getByRole("combobox", { name: "方案" });
     expect(armSelector.value).toBe("full-repair");
     expect(within(matrix).getByText("FAIL")).toBeTruthy();
     fireEvent.change(armSelector, { target: { value: "search-edit" } });
@@ -603,7 +642,7 @@ describe("CodingRunWorkbench", () => {
       { taskId: "T01", passed: true, publicPassed: true, hiddenPassed: true, accepted: true, turns: 4, toolCalls: 5, tokens: 250, durationMs: 180 },
     ] } } }] });
     render(<EvalDashboardPanel />);
-    const matrix = await screen.findByRole("region", { name: "Patchboard task matrix" });
+    const matrix = await screen.findByRole("region", { name: "基准任务结果" });
     expect(within(matrix).getAllByText("PASS")).toHaveLength(3);
     expect(within(matrix).getByText("350")).toBeTruthy();
     expect(within(matrix).getByText("300 ms")).toBeTruthy();
@@ -626,9 +665,9 @@ describe("CodingRunWorkbench", () => {
       ] });
     render(<EvalDashboardPanel />);
 
-    const selector = await screen.findByRole("combobox", { name: "Evaluation report" });
+    const selector = await screen.findByRole("combobox", { name: "评测报告" });
     fireEvent.change(selector, { target: { value: "chosen-b.json" } });
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await waitFor(() => expect(fetchEvalReports).toHaveBeenCalledTimes(2));
     fireEvent.change(selector, { target: { value: "latest-a.json" } });
     fireEvent.change(selector, { target: { value: "chosen-b.json" } });
@@ -638,7 +677,7 @@ describe("CodingRunWorkbench", () => {
     ] }); });
     await waitFor(() => expect(selector.value).toBe("chosen-b.json"));
 
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await waitFor(() => expect(fetchEvalReports).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(selector.value).toBe("latest-c.json"));
   });

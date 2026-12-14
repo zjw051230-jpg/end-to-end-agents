@@ -11,6 +11,10 @@ function phaseName(value) {
   return value === "explore" ? "explore" : "coding";
 }
 
+function phaseLabel(value) {
+  return value === "explore" ? "探索" : "编码";
+}
+
 function timestampValue(value) {
   const parsed = typeof value === "number" ? value : Date.parse(value || "");
   return Number.isFinite(parsed) ? parsed : 0;
@@ -80,44 +84,35 @@ function TraceWaterfallPanel({ run }) {
   const longestDuration = Math.max(0, ...records.map((record) => record.durationMs));
 
   return (
-    <section className="trace-panel" aria-label="Trace and cost analytics">
+    <section className="trace-panel" aria-label="运行耗时与用量">
       <section className="trace-summary" aria-labelledby="trace-summary-title">
         <div className="trace-section-heading">
-          <div>
-            <p className="pane-kicker">Run economics</p>
-            <h2 id="trace-summary-title">Cost &amp; Context Efficiency Summary</h2>
-          </div>
+          <h2 id="trace-summary-title">运行用量</h2>
         </div>
         <dl className="trace-metrics-grid">
-          <Metric label="KV-Cache hit" value={`${numberFormat.format(cacheHitPct)}%`} detail={`${numberFormat.format(cachedTokens)} / ${numberFormat.format(promptTokens)} cached prompt tokens`} />
-          <Metric label="Explore" value={`${numberFormat.format(number(explore.turns))} turns`} detail={`${numberFormat.format(number(explore.totalTokens))} tokens · ${numberFormat.format(number(explore.latencyMs))} ms`} />
-          <Metric label="Coding" value={`${numberFormat.format(number(coding.turns))} turns`} detail={`${numberFormat.format(number(coding.totalTokens))} tokens · ${numberFormat.format(number(coding.latencyMs))} ms`} />
-          <Metric label="Observation compaction" value={`${numberFormat.format(number(usage.compactedObservations))} compacted`} detail={`${numberFormat.format(number(usage.compactionSavedChars))} chars saved`} />
-          <Metric label="Total tokens" value={numberFormat.format(number(usage.totalTokens))} />
-          <Metric label="Reasoning tokens" value={numberFormat.format(number(usage.reasoningTokens))} />
-          <Metric label="Repair rounds" value={numberFormat.format(number(run?.repairRounds))} />
-          <Metric label="Latency" value={`${numberFormat.format(number(usage.latencyMs))} ms`} />
+          <Metric label="KV-Cache 命中率" value={`${numberFormat.format(cacheHitPct)}%`} detail={`${numberFormat.format(cachedTokens)} / ${numberFormat.format(promptTokens)} tokens`} />
+          <Metric label="总 Token" value={numberFormat.format(number(usage.totalTokens))} detail={`${numberFormat.format(number(usage.reasoningTokens))} 推理 Token`} />
+          <Metric label="总耗时" value={`${numberFormat.format(number(usage.latencyMs))} ms`} detail={`${numberFormat.format(number(run?.repairRounds))} 轮修复`} />
+          <Metric label="探索 / 编码" value={`${numberFormat.format(number(explore.turns))} / ${numberFormat.format(number(coding.turns))} 轮`} detail={`${numberFormat.format(number(explore.totalTokens))} / ${numberFormat.format(number(coding.totalTokens))} tokens · ${numberFormat.format(number(explore.latencyMs))} / ${numberFormat.format(number(coding.latencyMs))} ms`} />
         </dl>
+        <p className="trace-compaction-note">上下文压缩 {numberFormat.format(number(usage.compactedObservations))} 次 · 节省 {numberFormat.format(number(usage.compactionSavedChars))} 字符</p>
       </section>
 
       <section className="trace-waterfall" aria-labelledby="trace-waterfall-title">
         <div className="trace-section-heading">
-          <div>
-            <p className="pane-kicker">Execution trace</p>
-            <h2 id="trace-waterfall-title">Execution Span Waterfall</h2>
-          </div>
-          {records.length > 0 && <span className="trace-span-count">{numberFormat.format(records.length)} spans</span>}
+          <h2 id="trace-waterfall-title">调用耗时瀑布图</h2>
+          {records.length > 0 && <span className="trace-span-count">{numberFormat.format(records.length)} 次调用</span>}
         </div>
         {records.length ? (
           <div className="trace-waterfall-list">
             {records.map((record, index) => {
               const width = longestDuration > 0 ? Math.max(4, (record.durationMs / longestDuration) * 100) : 4;
-              const kindLabel = record.kind === "model" ? "Model" : record.kind === "verify" ? "Verify" : "Tool";
+              const kindLabel = record.kind === "model" ? "模型" : record.kind === "verify" ? "验证" : "工具";
               return (
                 <div className="trace-span-row" key={`${record.seq ?? record.timestamp ?? "span"}-${index}`}>
                   <div className="trace-span-description">
                     <span className={`trace-kind-badge trace-kind-badge--${record.kind}`}>{kindLabel}</span>
-                    <span className="trace-phase">{record.phase}</span>
+                    <span className="trace-phase">{phaseLabel(record.phase)}</span>
                     <strong title={record.label}>{record.label}</strong>
                   </div>
                   <div className="trace-span-bar-area" aria-label={`${kindLabel} duration ${numberFormat.format(record.durationMs)} milliseconds`}>
@@ -132,7 +127,7 @@ function TraceWaterfallPanel({ run }) {
             })}
           </div>
         ) : (
-          <p className="trace-empty">Execution spans will appear as the run progresses.</p>
+          <p className="trace-empty">运行产生调用后将在此展示耗时瀑布图</p>
         )}
       </section>
     </section>

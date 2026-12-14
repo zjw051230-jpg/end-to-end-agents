@@ -47,11 +47,32 @@ function shortHash(value) {
 }
 
 function displayStatus(run) {
-  if (!run) return "No run selected";
-  if (run.status === "awaiting_delivery_approval") return "Verified · Awaiting Delivery Approval";
-  if (run.status === "committed") return `Committed ${shortHash(run.delivery?.commitHash)}`;
-  if (run.status === "pr_created") return "Pull request created";
-  return String(run.status || "unknown").replaceAll("_", " ").replace(/^\w/, (value) => value.toUpperCase());
+  if (!run) return "暂无任务";
+  const labels = {
+    queued: "排队中",
+    preview_ready: "已就绪",
+    awaiting_plan_approval: "待确认计划",
+    awaiting_delivery_approval: "待确认提交",
+    running: "进行中",
+    verifying: "自动验证中",
+    repairing: "修复中",
+    verified: "已验证",
+    committed: "已提交",
+    pr_created: "已创建 PR",
+    failed: "失败",
+    stalled: "失败",
+    cancelled: "已取消",
+    interrupted: "已取消",
+  };
+  return labels[run.status] || "进行中";
+}
+
+function statusTone(status) {
+  if (["awaiting_plan_approval", "awaiting_delivery_approval"].includes(status)) return "warning";
+  if (["verified", "committed", "pr_created"].includes(status)) return "success";
+  if (["failed", "stalled"].includes(status)) return "failure";
+  if (["cancelled", "interrupted"].includes(status)) return "muted";
+  return "active";
 }
 
 function eventFromMessage(message) {
@@ -181,34 +202,34 @@ function eventLabel(event) {
   const payload = event?.payload || {};
   switch (event?.type) {
     case "tool.completed":
-      return `${payload.tool || "Tool"} · ${payload.summary || payload.status || "completed"}`;
+      return `${payload.tool || "工具调用"} · ${payload.summary || payload.status || "已完成"}`;
     case "tool.started":
-      return `${payload.tool || "Tool"} started`;
+      return `${payload.tool || "工具调用"} 已开始`;
     case "approval.requested":
-      return `${payload.gate === "delivery" ? "Delivery" : "Plan"} approval requested`;
+      return payload.gate === "delivery" ? "等待确认提交" : "等待确认计划";
     case "approval.granted":
-      return `${payload.gate === "delivery" ? "Delivery" : "Plan"} approval granted`;
+      return payload.gate === "delivery" ? "已批准提交" : "已批准计划";
     case "approval.rejected":
-      return `${payload.gate === "delivery" ? "Delivery" : "Plan"} approval rejected`;
+      return payload.gate === "delivery" ? "已驳回提交" : "已驳回计划";
     case "verification.started":
-      return "Verification started";
+      return "自动验证已开始";
     case "verification.completed":
-      return "Verification receipt recorded";
+      return "验证结果已记录";
     case "repair.started":
-      return "Repair round started";
+      return "开始新一轮修复";
     case "patch.updated":
-      return "Patch updated";
+      return "代码变更已更新";
     case "run.verified":
-      return "Run verified";
+      return "验证通过";
     case "run.committed":
-      return "Isolated commit created";
+      return "已创建隔离提交";
     case "run.failed":
     case "run.stalled":
-      return payload.error?.message || payload.error?.reason || payload.message || (event.type === "run.failed" ? "Run failed" : "Run stalled");
+      return payload.error?.message || payload.error?.reason || payload.message || "运行失败";
     case "run.cancelled":
-      return "Run cancelled";
+      return "运行已取消";
     default:
-      return event?.type?.replaceAll(".", " ") || "Run event";
+      return "运行状态已更新";
   }
 }
 
@@ -225,11 +246,13 @@ function planItems(value) {
   });
 }
 
-function CodingRunWorkbench({ config }) {
+function CodingRunWorkbench({ config, activeSection: activeSectionProp, onSectionChange }) {
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
   const [targetPath, setTargetPath] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [localSection, setLocalSection] = useState("runs");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [requireDeliveryApproval, setRequireDeliveryApproval] = useState(true);
   const [tab, setTab] = useState("plan");
@@ -239,6 +262,10 @@ function CodingRunWorkbench({ config }) {
   const [submitting, setSubmitting] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const requirementRef = useRef(null);
+  const activeSection = activeSectionProp ?? localSection;
+  const setActiveSection = onSectionChange ?? setLocalSection;
+  const standalone = activeSectionProp === undefined;
   const activeRunRef = useRef(activeRun);
   const selectedRunIdRef = useRef(null);
   const seenEventSeqRef = useRef(new Set());
@@ -282,7 +309,7 @@ function CodingRunWorkbench({ config }) {
             .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")))
           : [];
         setRuns(listedRuns);
-        const newestPending = listedRuns.find((run) => isActiveStatus(run.status)) || listedRuns[0] || null;
+        const newestPending = listedRuns.find((run) => isActiveStatus(run.status)) || null;
         if (newestPending) {
           activeRunRef.current = newestPending;
           selectedRunIdRef.current = newestPending.id;
@@ -555,274 +582,266 @@ function CodingRunWorkbench({ config }) {
     setTab("plan");
   }
 
+  function startNewRun() {
+    runGenerationRef.current += 1;
+    selectedRunIdRef.current = null;
+    activeRunRef.current = null;
+    setActiveRun(null);
+    setDelivery(null);
+    setPatchText("");
+    setEvents([]);
+    setLoadError("");
+    setActionLoading(false);
+    setRequirement("");
+    setTab("plan");
+    setActiveSection("runs");
+    window.requestAnimationFrame(() => requirementRef.current?.focus());
+  }
+
+  const starterExamples = [
+    { title: "搜索忽略大小写", requirement: "让 Issue 标题搜索不区分大小写，并补充单元测试" },
+    { title: "新增任务优先级", requirement: "在表单、接口和列表中支持 low / medium / high 优先级" },
+    { title: "列表分页与排序", requirement: "为任务列表增加分页参数以及按标题或创建时间排序" },
+    { title: "统计排除归档", requirement: "汇总统计默认排除已归档任务，并单独返回归档计数" },
+  ];
+
+  const stages = ["探索代码", "生成计划", "修改代码", "自动验证"];
+  const completedStage = activeRun?.status === "verified" || ["committed", "pr_created"].includes(activeRun?.status)
+    ? 4
+    : activeRun?.patchSummary || ["verifying", "repairing"].includes(activeRun?.status)
+      ? 3
+      : activeRun?.plan || ["awaiting_plan_approval", "awaiting_delivery_approval"].includes(activeRun?.status)
+        ? 2
+        : 1;
+
   const workspace = activeRun?.workspace || {};
-  const workspacePatchSummary = activeRun?.patchSummary || {};
   const runUsage = activeRun?.usage || {};
-  const statusClass = `status-${activeRun?.status || "empty"}`;
+  const targetName = workspace.targetId || activeRun?.targetId || activeRun?.targetPath || config?.targetRepoPath || "Patchboard";
+  const targetDisplayName = String(targetName).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Patchboard";
+  const commitReady = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status)
+    && (deliveryApproved || activeRun?.requireDeliveryApproval === false) && checklistReady && Boolean(delivery?.canCommit);
+  const deliveryApprovalRequired = activeRun?.requireDeliveryApproval !== false && !deliveryApproved;
 
   return (
     <main className="coding-workbench">
-      {pendingGate && (
-        <section className={`approval-banner approval-banner--${pendingGate}`} aria-label="Pending approval" role="status">
-          <div className="approval-banner-mark" aria-hidden="true">!</div>
-          <div>
-            <strong>{pendingGate === "plan" ? "Plan approval needed" : "Delivery approval needed"}</strong>
-            <p>{pendingGate === "plan" ? "The agent is waiting for your plan review." : "The verified patch is waiting for delivery approval."}</p>
-          </div>
-          <button className="button button-secondary" type="button" onClick={() => setTab(pendingGate === "plan" ? "plan" : "changes")}>
-            Review {pendingGate}
-          </button>
-        </section>
+      {standalone && (
+        <nav className="workbench-section-nav" role="tablist" aria-label="工作区">
+          {[["runs", "任务"], ["eval", "评测"]].map(([value, label]) => (
+            <button key={value} type="button" role="tab" aria-selected={activeSection === value} className={activeSection === value ? "studio-section-tab active" : "studio-section-tab"} onClick={() => setActiveSection(value)}>{label}</button>
+          ))}
+        </nav>
       )}
 
-      {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
-
-      <div className="coding-workbench-grid">
-        <aside className="workbench-left-rail" aria-label="Runs and workspace">
-          <section className="rail-section run-composer-section">
-            <div className="pane-title-row">
-              <div>
-                <p className="pane-kicker">Runs</p>
-                <h2>New coding run</h2>
-              </div>
-              <span className="subtle-count">{runs.length}</span>
-            </div>
-            <form className="run-composer" onSubmit={submitRun}>
-              <label className="field-label" htmlFor="autonomous-requirement">Requirement</label>
-              <textarea
-                id="autonomous-requirement"
-                aria-label="Autonomous requirement"
-                value={requirement}
-                onChange={(event) => setRequirement(event.target.value)}
-                placeholder="Describe the change to make…"
-                rows={4}
-              />
-              <label className="field-label" htmlFor="target-path">Target repository</label>
-              <input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder="Built-in Patchboard (default)" />
-              <label className="check-option">
-                <input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />
-                Require plan approval
-              </label>
-              <label className="check-option">
-                <input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />
-                Require delivery approval
-              </label>
-              <button className="button button-primary run-start-button" type="submit" disabled={submitting || !requirement.trim()}>
-                {submitting ? "Starting…" : "Start Autonomous Run"}
-              </button>
-            </form>
-          </section>
-
-          <section className="rail-section runs-list-section">
-            <div className="pane-title-row">
-              <div>
-                <p className="pane-kicker">History</p>
-                <h2>Persisted runs</h2>
-              </div>
-              {activeRun && <span className={`run-state-dot ${isActiveStatus(activeRun.status) ? "is-active" : ""}`} aria-label={isActiveStatus(activeRun.status) ? "Active run" : "Finished run"} />}
-            </div>
+      {activeSection === "eval" ? (
+        <div className="eval-workbench-content"><EvalDashboardPanel /></div>
+      ) : (
+        <div className="coding-workbench-grid">
+          <aside className="workbench-left-rail" aria-label="任务历史">
+            <button className="new-run-button" type="button" onClick={startNewRun}>+ 新建任务</button>
+            <div className="run-history-heading">历史任务</div>
             {runs.length === 0 ? (
-              <p className="rail-empty">Runs will appear here after they are submitted.</p>
+              <p className="rail-empty">暂无历史任务</p>
             ) : (
               <ul className="run-list">
                 {runs.map((run) => (
                   <li key={run.id}>
-                    <button className={activeRun?.id === run.id ? "run-list-item selected" : "run-list-item"} type="button" onClick={() => selectRun(run)}>
-                      <span className="run-list-topline"><strong>{run.id}</strong><small>{run.status?.replaceAll("_", " ")}</small></span>
-                      <span className="run-list-requirement">{run.requirement || "Coding run"}</span>
+                    <button
+                      className={activeRun?.id === run.id ? "run-list-item selected" : "run-list-item"}
+                      type="button"
+                      aria-label={"选择任务：" + (run.requirement || "未命名任务") + "，" + displayStatus(run)}
+                      onClick={() => selectRun(run)}
+                    >
+                      <span className={"run-list-dot run-list-dot--" + statusTone(run.status)} aria-hidden="true" />
+                      <span className="run-list-copy">
+                        <strong>{run.requirement || "未命名任务"}</strong>
+                        <small>{displayStatus(run)}</small>
+                      </span>
                     </button>
                   </li>
                 ))}
               </ul>
             )}
-          </section>
+          </aside>
 
-          <section className="rail-section workspace-summary" aria-label="Active workspace summary">
-            <div className="pane-title-row">
-              <div>
-                <p className="pane-kicker">Workspace</p>
-                <h2>Active target</h2>
+          {activeRun ? (
+            <section className="run-main-canvas" aria-label="任务工作区">
+              <header className="run-header">
+                <div className="run-header-title">
+                  <h1>{activeRun.requirement || activeRun.id}</h1>
+                  <span className={"run-status-label run-status-label--" + statusTone(activeRun.status)}>{displayStatus(activeRun)}</span>
+                </div>
+                <div className="run-header-actions">
+                  {CANCELABLE_STATUSES.has(activeRun.status) && (
+                    <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>停止运行</button>
+                  )}
+                  {commitReady && (
+                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={createIsolatedCommit}>提交到隔离分支</button>
+                  )}
+                </div>
+              </header>
+              <p className="run-metadata">
+                <span>{targetDisplayName}</span>
+                {workspace.branch && <><span aria-hidden="true">·</span><span>{workspace.branch}</span></>}
+                {changedFiles.length > 0 && <><span aria-hidden="true">·</span><span><b className="diff-addition-count">+{formatCount(additions)}</b> / <b className="diff-deletion-count">−{formatCount(deletions)}</b></span></>}
+                {Number(runUsage.turns) > 0 && <><span aria-hidden="true">·</span><span>{formatCount(runUsage.turns)} 轮</span></>}
+                {Number(runUsage.totalTokens) > 0 && <><span aria-hidden="true">·</span><span>{formatCount(runUsage.totalTokens)} tokens</span></>}
+              </p>
+
+              <ol className="run-progress" aria-label="任务进度">
+                {stages.map((stage, index) => {
+                  const stageNumber = index + 1;
+                  const state = stageNumber < completedStage ? "complete" : stageNumber === completedStage && completedStage < stages.length ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
+                  return <li className={"run-progress-step run-progress-step--" + state} key={stage}><span>{stageNumber}</span>{stage}</li>;
+                })}
+              </ol>
+
+              {pendingGate === "plan" && (
+                <section className="approval-banner approval-banner--plan" aria-label="计划待确认" role="status">
+                  <strong>计划已生成，请确认后开始修改</strong>
+                  <div className="approval-actions">
+                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("plan")}>批准并执行</button>
+                    <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("plan", "reject")}>驳回</button>
+                  </div>
+                </section>
+              )}
+              {pendingGate === "delivery" && (
+                <section className="approval-banner approval-banner--delivery" aria-label="提交待确认" role="status">
+                  <strong>验证已通过，确认允许创建隔离提交？</strong>
+                  <div className="approval-actions">
+                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("delivery")}>批准提交</button>
+                    <button className="button button-secondary" type="button" onClick={() => setTab("changes")}>查看变更</button>
+                    <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>驳回</button>
+                  </div>
+                </section>
+              )}
+              {activeRun.status === "verified" && deliveryApprovalRequired && (
+                <section className="approval-banner approval-banner--delivery" aria-label="提交待确认">
+                  <strong>验证已通过，请确认后创建隔离提交</strong>
+                  <div className="approval-actions">
+                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("delivery")}>批准提交</button>
+                    <button className="button button-primary" type="button" disabled>提交到隔离分支</button>
+                  </div>
+                </section>
+              )}
+              {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
+              {activeRun.status === "committed" && (
+                <p className="commit-result" aria-label="Delivery actions">已提交到隔离分支 · {activeRun.delivery?.commitHash || delivery?.commitHash || "提交已创建"}{delivery?.remoteDisabled === true ? " · 远程推送和 PR 已禁用" : ""}</p>
+              )}
+
+              <div className="artifact-tabs" role="tablist" aria-label="任务内容">
+                {[
+                  ["plan", "概览"],
+                  ["changes", "代码变更" + (changedFiles.length ? " (" + changedFiles.length + ")" : "")],
+                  ["verify", "验证与耗时"],
+                ].map(([value, label]) => (
+                  <button key={value} role="tab" aria-selected={tab === value} className={tab === value ? "artifact-tab active" : "artifact-tab"} type="button" onClick={() => setTab(value)}>{label}</button>
+                ))}
               </div>
-            </div>
-            {activeRun ? (
-              <dl className="workspace-facts">
-                <div><dt>Target</dt><dd title={workspace.targetId || activeRun.targetId || "—"}>{workspace.targetId || activeRun.targetId || "—"}</dd></div>
-                <div><dt>Branch</dt><dd title={workspace.branch || "—"}>{workspace.branch || "—"}</dd></div>
-                <div><dt>Base commit</dt><dd>{shortHash(workspace.baseCommit)}</dd></div>
-                <div><dt>Changed files</dt><dd>{formatCount(changedFiles.length || workspacePatchSummary.changedFiles?.length)}</dd></div>
-                <div><dt>Patch size</dt><dd><span className="diff-addition-count">+{formatCount(additions)}</span> / <span className="diff-deletion-count">−{formatCount(deletions)}</span></dd></div>
-              </dl>
-            ) : <p className="rail-empty">Select or start a run to view its workspace.</p>}
-          </section>
-        </aside>
 
-        <section className="artifact-canvas" aria-label="Run artifacts">
-          <div className="artifact-canvas-heading">
-            <div>
-              <p className="pane-kicker">Artifact canvas</p>
-              <h1>{activeRun?.id || "Coding run"}</h1>
-              <p className="canvas-requirement">{activeRun?.requirement || "Plan, inspect changes, and verify the isolated workspace."}</p>
-            </div>
-            {activeRun && <span className={`status-chip ${statusClass}`}>{displayStatus(activeRun)}</span>}
-          </div>
-          <div className="artifact-tabs" role="tablist" aria-label="Run artifact tabs">
-            {[["plan", "Plan"], ["changes", "Changes"], ["verify", "Verify & Logs"], ["trace", "Trace"], ["eval", "Eval"]].map(([value, label]) => (
-              <button
-                key={value}
-                role="tab"
-                aria-selected={tab === value}
-                className={tab === value ? "artifact-tab active" : "artifact-tab"}
-                type="button"
-                onClick={() => setTab(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+              <div className="artifact-tab-panel">
+                {tab === "plan" && (
+                  <div className="overview-content">
+                    <section className="plan-artifact" aria-label="执行计划">
+                      {activeRun.plan ? (
+                        <>
+                          <div className="plan-summary-block"><h2>{activeRun.plan.summary || "实施计划"}</h2></div>
+                          {planItems(activeRun.plan.steps).length > 0 && <div className="plan-section"><h3>实施步骤</h3><ol className="plan-steps">{planItems(activeRun.plan.steps).map((step, index) => <li key={index + "-" + step}>{step}</li>)}</ol></div>}
+                          {planItems(activeRun.plan.candidateFiles).length > 0 && <div className="plan-section"><h3>涉及文件</h3><ul className="plan-inline-files">{planItems(activeRun.plan.candidateFiles).map((file) => <li key={file}><code>{file}</code></li>)}</ul></div>}
+                          {planItems(activeRun.plan.verificationStrategy).length > 0 && <div className="plan-section"><h3>验证方式</h3><ul>{planItems(activeRun.plan.verificationStrategy).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
+                          {planItems(activeRun.plan.risks).length > 0 && <div className="plan-section"><h3>风险</h3><ul className="risk-list">{planItems(activeRun.plan.risks).map((risk, index) => <li key={index + "-" + risk}>{risk}</li>)}</ul></div>}
+                        </>
+                      ) : <p className="muted-copy">{activeRun.status === "queued" ? "任务已排队，等待开始…" : "正在探索代码库并制定实施计划…"}</p>}
+                    </section>
 
-          <div className="artifact-tab-panel">
-            {tab === "plan" && (
-              <section className="plan-artifact" aria-label="Agent plan">
-                {activeRun?.plan ? (
-                  <>
-                    <div className="plan-summary-block">
-                      <p className="pane-kicker">Agent plan</p>
-                      <h2>{activeRun.plan.summary || "Implementation plan"}</h2>
-                    </div>
-                    <div className="plan-section">
-                      <h3>Steps</h3>
-                      {planItems(activeRun.plan.steps).length ? (
-                        <ol className="plan-steps">{planItems(activeRun.plan.steps).map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol>
-                      ) : <p className="muted-copy">No steps have been recorded.</p>}
-                    </div>
-                    <div className="plan-columns">
-                      <div className="plan-section">
-                        <h3>Candidate files</h3>
-                        {planItems(activeRun.plan.candidateFiles).length ? <ul>{planItems(activeRun.plan.candidateFiles).map((file) => <li key={file}><code>{file}</code></li>)}</ul> : <p className="muted-copy">No candidate files listed.</p>}
-                      </div>
-                      <div className="plan-section">
-                        <h3>Verification strategy</h3>
-                        {planItems(activeRun.plan.verificationStrategy).length ? <ul>{planItems(activeRun.plan.verificationStrategy).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul> : <p className="muted-copy">No verification strategy recorded.</p>}
-                      </div>
-                    </div>
-                    <div className="plan-section">
-                      <h3>Risks</h3>
-                      {planItems(activeRun.plan.risks).length ? <ul className="risk-list">{planItems(activeRun.plan.risks).map((risk, index) => <li key={`${index}-${risk}`}>{risk}</li>)}</ul> : <p className="muted-copy">No risks listed.</p>}
-                    </div>
-                    {activeRun.status === "awaiting_plan_approval" && (
-                      <div className="gate-actions plan-gate-actions">
-                        <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("plan")}>
-                          Approve Plan
-                        </button>
-                        <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("plan", "reject")}>
-                          Reject
-                        </button>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="artifact-empty-state">
-                    <span className="empty-state-index">01</span>
-                    <h2>Plan artifact not available yet</h2>
-                    <p>The run will add its plan here after workspace exploration.</p>
+                    <section className="activity-content" aria-label="执行动态">
+                      <h2>执行动态</h2>
+                      {activityItems.length > 0 ? (
+                        <ol className="activity-list">
+                          {activityItems.map((event, index) => (
+                            <li className={"activity-event activity-event--" + eventTone(event.type)} key={(event.seq || event.timestamp || "event") + "-" + index}>
+                              <span className="activity-marker" aria-hidden="true" />
+                              <div><strong>{eventLabel(event)}</strong><time>{event.timestamp ? new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}</time></div>
+                            </li>
+                          ))}
+                        </ol>
+                      ) : <p className="rail-empty">暂无执行动态</p>}
+                    </section>
                   </div>
                 )}
-              </section>
-            )}
 
-            {tab === "changes" && (
-              <UnifiedDiffView patchText={patchText} changedFiles={changedFiles} additions={additions} deletions={deletions} />
-            )}
+                {tab === "changes" && <UnifiedDiffView patchText={patchText} changedFiles={changedFiles} additions={additions} deletions={deletions} />}
 
-            {tab === "verify" && (
-              <section className="verification-artifact" aria-label="Verification and logs">
-                <div className="receipt-heading">
-                  <div>
-                    <p className="pane-kicker">Quality gate</p>
-                    <h2>Verification receipt</h2>
-                  </div>
-                  {receipt && <span className={receipt.passed ? "receipt-result passed" : "receipt-result failed"}>{receipt.passed ? "Passed" : "Failed"}</span>}
-                </div>
-                {receipt ? (
-                  <dl className="receipt-grid">
-                    <div><dt>Profile</dt><dd>{receipt.profileId || "—"}</dd></div>
-                    <div><dt>Tests passed / executed</dt><dd>{formatCount(receipt.testsPassed)} / {formatCount(receipt.testsExecuted)}</dd></div>
-                    <div><dt>Patch hash</dt><dd title={receipt.patchHash || ""}>{shortHash(receipt.patchHash)}</dd></div>
-                    <div><dt>Duration</dt><dd>{Number(receipt.durationMs) || 0} ms</dd></div>
-                    <div className="receipt-wide"><dt>Failure reason</dt><dd>{receipt.failureReason || receipt.error?.message || "—"}</dd></div>
-                  </dl>
-                ) : <p className="muted-copy">Verification has not produced a receipt yet.</p>}
-                <div className="terminal-card">
-                  <div className="terminal-heading"><span>Verification output</span><span className="terminal-live-dot" aria-hidden="true" /></div>
-                  {receipt?.stdoutTail && <div className="terminal-stream"><h3>stdout</h3><pre>{receipt.stdoutTail}</pre></div>}
-                  {receipt?.stderrTail && <div className="terminal-stream terminal-stream--stderr"><h3>stderr</h3><pre>{receipt.stderrTail}</pre></div>}
-                  {(activeRun?.error?.message || activeRun?.error?.reason || activeRun?.error?.detail) && (
-                    <div className="terminal-stream terminal-stream--stderr"><h3>failure</h3><pre>{activeRun.error.message || activeRun.error.reason || activeRun.error.detail}</pre></div>
+                {tab === "verify" && (
+                  <section className="verification-artifact" aria-label="验证与耗时">
+                    <div className="receipt-heading"><h2>验证结果</h2>{receipt && <span className={receipt.passed ? "receipt-result passed" : "receipt-result failed"}>{receipt.passed ? "通过" : "失败"}</span>}</div>
+                    {receipt ? (
+                      <dl className="receipt-grid">
+                        <div><dt>测试通过 / 执行</dt><dd>{formatCount(receipt.testsPassed)} / {formatCount(receipt.testsExecuted)}</dd></div>
+                        <div><dt>耗时</dt><dd>{Number(receipt.durationMs) || 0} ms</dd></div>
+                        <div><dt>验证配置</dt><dd>{receipt.profileId || "—"}</dd></div>
+                        <div><dt>变更摘要</dt><dd title={receipt.patchHash || ""}>{shortHash(receipt.patchHash)}</dd></div>
+                        {(receipt.failureReason || receipt.error?.message) && <div className="receipt-wide"><dt>失败原因</dt><dd>{receipt.failureReason || receipt.error?.message}</dd></div>}
+                      </dl>
+                    ) : <p className="muted-copy">验证结果将在运行后显示</p>}
+                    <div className="terminal-card" aria-label="验证日志">
+                      {(receipt?.stdoutTail || receipt?.stderrTail || activeRun?.error?.message || activeRun?.error?.reason || activeRun?.error?.detail) ? (
+                        <>
+                          {receipt?.stdoutTail && <div className="terminal-stream"><h3>标准输出</h3><pre>{receipt.stdoutTail}</pre></div>}
+                          {receipt?.stderrTail && <div className="terminal-stream terminal-stream--stderr"><h3>错误输出</h3><pre>{receipt.stderrTail}</pre></div>}
+                          {(activeRun?.error?.message || activeRun?.error?.reason || activeRun?.error?.detail) && <div className="terminal-stream terminal-stream--stderr"><h3>运行错误</h3><pre>{activeRun.error.message || activeRun.error.reason || activeRun.error.detail}</pre></div>}
+                        </>
+                      ) : <p className="terminal-empty">暂无验证日志</p>}
+                    </div>
+                    <TraceWaterfallPanel run={activeRun} />
+                  </section>
+                )}
+              </div>
+            </section>
+          ) : (
+            <section className="focus-composer-area" aria-label="新建任务">
+              <div className="focus-composer-content">
+                <h1>告诉 Agent 你想修改什么</h1>
+                <form className="focus-composer" onSubmit={submitRun}>
+                  <textarea
+                    ref={requirementRef}
+                    id="autonomous-requirement"
+                    aria-label="Autonomous requirement"
+                    value={requirement}
+                    onChange={(event) => setRequirement(event.target.value)}
+                    onKeyDown={(event) => {
+                      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                        event.preventDefault();
+                        event.currentTarget.form?.requestSubmit();
+                      }
+                    }}
+                    placeholder="描述要实现的功能、修复的 Bug 或重构需求…（⌘/Ctrl + Enter 开始）"
+                    rows={3}
+                  />
+                  {settingsOpen && (
+                    <div className="composer-settings" aria-label="运行设置">
+                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder="内置 Patchboard（默认）" /></label>
+                      <label className="check-option"><input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />执行前确认计划</label>
+                      <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
+                    </div>
                   )}
-                  {!receipt?.stdoutTail && !receipt?.stderrTail && !activeRun?.error && <p className="terminal-empty">No verification output recorded.</p>}
+                  <div className="composer-footer">
+                    <button className="settings-toggle" type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}>运行设置 {settingsOpen ? "⌃" : "⌄"}</button>
+                    <button className="button button-primary run-start-button" type="submit" disabled={submitting || !requirement.trim()}>{submitting ? "正在启动…" : "开始执行"}</button>
+                  </div>
+                </form>
+                {loadError && <p className="workbench-alert" role="alert">{loadError}</p>}
+                <div className="starter-examples" aria-label="任务示例">
+                  {starterExamples.map((example) => (
+                    <button key={example.title} type="button" aria-label={example.title} onClick={() => { setRequirement(example.requirement); requirementRef.current?.focus(); }}>
+                      <strong>{example.title}</strong><span>{example.requirement}</span>
+                    </button>
+                  ))}
                 </div>
-              </section>
-            )}
-            {tab === "trace" && <TraceWaterfallPanel run={activeRun} />}
-            {tab === "eval" && <EvalDashboardPanel />}
-          </div>
-        </section>
-
-        <aside className="workbench-right-rail" aria-label="Activity and telemetry">
-          <details className="activity-panel" open>
-            <summary><span><span className="pane-kicker">Live feed</span><strong>Activity timeline</strong></span><span className="activity-count">{activityItems.length}</span></summary>
-            {activityItems.length > 0 ? (
-              <ol className="activity-list">
-                {activityItems.map((event, index) => (
-                  <li className={`activity-event activity-event--${eventTone(event.type)}`} key={`${event.seq || event.timestamp || "event"}-${index}`}>
-                    <span className="activity-marker" aria-hidden="true" />
-                    <div><strong>{eventLabel(event)}</strong><time>{event.timestamp ? new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Live"}</time></div>
-                  </li>
-                ))}
-              </ol>
-            ) : <p className="rail-empty">Run activity will stream here.</p>}
-          </details>
-          <section className="telemetry-panel" aria-label="Telemetry">
-            <div className="pane-title-row"><div><p className="pane-kicker">Run metrics</p><h2>Telemetry</h2></div></div>
-            <dl className="telemetry-table">
-              <div><dt>Turns</dt><dd>{formatCount(runUsage.turns)}</dd></div>
-              <div><dt>Tool calls</dt><dd>{formatCount(runUsage.toolCalls)}</dd></div>
-              <div><dt>Repair rounds</dt><dd>{formatCount(activeRun?.repairRounds)}</dd></div>
-              <div><dt>Total tokens</dt><dd>{formatCount(runUsage.totalTokens)}</dd></div>
-              <div><dt>Cached tokens</dt><dd>{formatCount(runUsage.cachedTokens)}</dd></div>
-              <div><dt>Latency</dt><dd>{formatCount(runUsage.latencyMs)} ms</dd></div>
-            </dl>
-          </section>
-        </aside>
-      </div>
-
-      <footer className="delivery-dock" aria-label="Delivery actions">
-        <div className="dock-status">
-          <span className={`dock-status-mark ${activeRun?.status === "failed" || activeRun?.status === "stalled" ? "is-failure" : activeRun?.status === "committed" ? "is-success" : ""}`} aria-hidden="true" />
-          <div><p className="pane-kicker">Run state</p><strong>{displayStatus(activeRun)}</strong></div>
-          {currentPatchHash && <code title={currentPatchHash}>patch {shortHash(currentPatchHash)}</code>}
+              </div>
+            </section>
+          )}
         </div>
-        <div className="dock-actions">
-          {activeRun && CANCELABLE_STATUSES.has(activeRun.status) && (
-            <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>Cancel Run</button>
-          )}
-          {COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && currentPatchHash && !deliveryApproved && (
-            <>
-              <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("delivery")}>
-                Approve Delivery
-              </button>
-              {activeRun.status === "awaiting_delivery_approval" && <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>Reject</button>}
-            </>
-          )}
-          {COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && delivery?.canCommit && deliveryApproved && checklistReady && (
-            <button className="button button-primary" type="button" disabled={actionLoading || !delivery?.canCommit} onClick={createIsolatedCommit}>
-              Create Isolated Commit
-            </button>
-          )}
-          {delivery?.remoteDisabled === true && <span className="remote-disabled-note">Remote Push/PR disabled in sandbox</span>}
-          {activeRun?.status === "committed" && <span className="commit-hash">Commit {activeRun.delivery?.commitHash || delivery?.commitHash || "created"}</span>}
-        </div>
-      </footer>
+      )}
     </main>
   );
 }
