@@ -299,7 +299,7 @@ function App() {
           <div className="topbar-context" aria-label="Current target and model">
             <span className="topbar-repo" title={config?.targetRepoPath || config?.repoPath || ""}>{getTargetLabel(config, activeWorkspaceView)}</span>
             <span aria-hidden="true">·</span>
-            <span className="topbar-model">{getModelLabel(config)}</span>
+            <span className="topbar-model" title={getModelLabel(config)}>{getModelLabel(config)}</span>
           </div>
           <button
             type="button"
@@ -313,7 +313,7 @@ function App() {
       </header>
 
       {activeWorkspaceView === "autonomous" ? (
-        <CodingRunWorkbench config={config} defaultTargetLabel={getTargetLabel(config, "autonomous")} activeSection={studioSection} onSectionChange={setStudioSection} />
+        <CodingRunWorkbench config={config} defaultTargetLabel={getTargetLabel(config, "autonomous")} defaultTargetIsBuiltIn={!config?.targetRepoExplicit} activeSection={studioSection} onSectionChange={setStudioSection} />
       ) : (
         <main className="mission-shell">
           <section className="mission-hero">

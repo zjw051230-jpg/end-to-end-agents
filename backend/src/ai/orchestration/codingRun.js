@@ -14,6 +14,7 @@ const { buildTaskSpec, buildExecutionPolicy } = require("./executionPolicy");
 const { createRunBudget, DEFAULT_RUN_BUDGETS } = require("./runBudget");
 const { createLoopDetector } = require("./loopDetector");
 const { runBoundedAgentLoop } = require("./agentLoop");
+const { countDiffLines } = require("../delivery/runDeliveryGate");
 
 function createCodingRunExecutor({
   config = {},
@@ -202,11 +203,12 @@ function createCodingRunExecutor({
       };
       const onMutation = () => {
         patchState = computeWorkspacePatchState({ workspaceRoot, baseCommit: workspace.baseCommit });
+        const publicPatch = buildPublicPatchView({ workspaceRoot, baseCommit: workspace.baseCommit, policy, patchState });
         emit("patch.updated", {
           patchHash: patchState.patchHash,
-          changedFiles: visibleChangedFiles(workspaceRoot, patchState.changedFiles, policy),
-          additions: patchState.additions,
-          deletions: patchState.deletions,
+          changedFiles: publicPatch.changedFiles,
+          additions: publicPatch.additions,
+          deletions: publicPatch.deletions,
         });
         const loopDetection = loopDetector.recordPatchHash(patchState.patchHash);
         return { patchState, loopDetection };
@@ -350,11 +352,7 @@ function memoryScopeKey(target) {
 
 function buildPublicPatchView({ workspaceRoot, baseCommit, policy, patchState } = {}) {
   const diff = getGitDiff({ workspaceRoot, baseCommit, policy, maxLines: Number.MAX_SAFE_INTEGER });
-  const counts = { additions: 0, deletions: 0 };
-  for (const line of diff.patchText.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) counts.additions += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) counts.deletions += 1;
-  }
+  const counts = countDiffLines(diff.patchText);
   return {
     patchHash: patchState?.patchHash || null,
     patchText: diff.patchText,

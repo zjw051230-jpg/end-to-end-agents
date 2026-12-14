@@ -27,7 +27,7 @@ function readableFiles(workspaceRoot, files, policy) {
   });
 }
 
-function lineCounts(patchText) {
+function countDiffLines(patchText) {
   let additions = 0;
   let deletions = 0;
   let oldRemaining = 0;
@@ -74,7 +74,7 @@ function previewRunDelivery({ run, policy } = {}) {
     policy,
     maxLines: Number.MAX_SAFE_INTEGER,
   });
-  const counts = lineCounts(publicDiff.patchText);
+  const counts = countDiffLines(publicDiff.patchText);
   const publicChecklist = { ...checklist, changedFiles: allowedFiles };
   const commitEligible = COMMIT_ELIGIBLE_STATUSES.has(run.status);
   const canCommit = commitEligible && checklist.ready;
@@ -350,4 +350,4 @@ function gitBuffer(cwd, args, options = {}) {
   return result.stdout || Buffer.alloc(0);
 }
 
-module.exports = { previewRunDelivery, commitRunDelivery, previewRunRemoteDelivery, rejectSandboxRemotePr };
+module.exports = { previewRunDelivery, commitRunDelivery, previewRunRemoteDelivery, rejectSandboxRemotePr, countDiffLines };

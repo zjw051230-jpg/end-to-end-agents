@@ -105,6 +105,25 @@ async function runBoundedAgentLoop({
       continue;
     }
 
+    if (isFinalExploreTurn) {
+      const snapshot = budget.snapshot?.() || {};
+      const limits = budget.limits || {};
+      const globalReason = snapshot.elapsedMs >= limits.maxDurationMs
+        ? `Run duration exceeded ${limits.maxDurationMs} ms`
+        : snapshot.toolCalls >= limits.maxToolCalls
+          ? `Tool call budget exceeded (${limits.maxToolCalls})`
+          : null;
+      if (globalReason) return { status: "failed", errorCode: "BUDGET_EXHAUSTED", reason: globalReason, turns, budget: snapshot };
+      for (const call of toolCalls) {
+        const name = String(call?.function?.name || "");
+        const toolCallId = String(call?.id || "");
+        const result = { ok: false, errorCode: "EXPLORE_TOOL_BUDGET_REACHED", message: "Exploration tool budget reached. Return your final AgentPlan JSON using the evidence already gathered." };
+        emit("tool.completed", { tool: name || "unknown", toolCallId, summary: resultSummary(result), status: "skipped", errorCode: result.errorCode, phase, durationMs: 0 });
+        messages.push(encodeToolResultMessage({ toolCallId, name, result }));
+      }
+      continue;
+    }
+
     const pendingDirectives = [];
     for (const call of toolCalls) {
       if (signal?.aborted) return cancelledResult(turns);

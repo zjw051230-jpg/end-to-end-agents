@@ -289,6 +289,7 @@ describe("CodingRunWorkbench", () => {
     });
 
     render(<CodingRunWorkbench />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "批准提交" }).disabled).toBe(false));
     fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
 
     await waitFor(() => {
@@ -298,8 +299,8 @@ describe("CodingRunWorkbench", () => {
         expectedPatchHash: patchHash,
       });
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(false));
-    fireEvent.click(screen.getByRole("button", { name: "提交到隔离分支" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "提交到隔离分支" })[0].disabled).toBe(false));
+    fireEvent.click(screen.getAllByRole("button", { name: "提交到隔离分支" })[0]);
 
     await waitFor(() => expect(deliveryCommit).toHaveBeenCalledWith("run-delivery"));
     await waitFor(() => expect(screen.getByLabelText("Delivery actions").textContent).toContain(commitHash));
@@ -351,6 +352,12 @@ describe("CodingRunWorkbench", () => {
     expect(screen.getByLabelText("目标仓库").placeholder).toBe("默认：conduit-realworld-example-app");
   });
 
+  test("treats an explicit external repository named Patchboard as an external target", async () => {
+    render(<CodingRunWorkbench config={{ targetRepoExplicit: true, targetRepoPath: "/ext/Patchboard" }} defaultTargetLabel="Patchboard" />);
+    fireEvent.click(screen.getByRole("button", { name: /运行设置/ }));
+    expect(screen.getByLabelText("目标仓库").placeholder).toBe("默认：Patchboard");
+  });
+
   test.each(["pending", "failed"])("F5 forces Legacy execution mode when config is %s", async (configState) => {
     if (configState === "pending") fetchConfig.mockReturnValue(new Promise(() => {}));
     else fetchConfig.mockRejectedValue(new Error("config request failed"));
@@ -389,14 +396,14 @@ describe("CodingRunWorkbench", () => {
     render(<CodingRunWorkbench />);
     await waitFor(() => expect(Source.sources).toHaveLength(1));
     fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "提交到隔离分支" })).toBeNull());
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "提交到隔离分支" })[0].disabled).toBe(true));
     await waitFor(() => expect(deliveryPreview.mock.calls.length).toBeGreaterThanOrEqual(2));
-    await waitFor(() => expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(false));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "提交到隔离分支" })[0].disabled).toBe(false));
 
     act(() => Source.sources[0].emit("patch.updated", { seq: 1, type: "patch.updated", payload: { patchHash: "f1-next-patch" } }));
     await waitFor(() => expect(deliveryPreview.mock.calls.length).toBeGreaterThanOrEqual(3));
     expect(screen.getByRole("button", { name: "批准提交" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "提交到隔离分支" }).disabled).toBe(true);
+    expect(screen.getAllByRole("button", { name: "提交到隔离分支" })[0].disabled).toBe(true);
   });
 
   test("F4 ignores repeated Ctrl or Meta Enter while a submit is pending", async () => {
@@ -484,7 +491,8 @@ describe("CodingRunWorkbench", () => {
     deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: "hash-old", checklist: { ready: true }, canCommit: true } });
     deliveryCommit.mockImplementation(() => new Promise((resolve) => { resolveCommit = resolve; }));
     render(<CodingRunWorkbench />);
-    fireEvent.click(await screen.findByRole("button", { name: "提交到隔离分支" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "提交到隔离分支" })[0].disabled).toBe(false));
+    fireEvent.click(screen.getAllByRole("button", { name: "提交到隔离分支" })[0]);
     const otherRunButton = screen.getByRole("button", { name: "选择任务：Add a compact delivery summary，失败" });
     fireEvent.click(otherRunButton);
     await waitFor(() => expect(otherRunButton.className).toContain("selected"));
@@ -501,6 +509,7 @@ describe("CodingRunWorkbench", () => {
     deliveryPreview.mockResolvedValue({ delivery: { currentPatchHash: patchHash, checklist: { ready: true }, canCommit: true } });
     approveRunGate.mockResolvedValue({ run: createRun({ ...run, approvals: { delivery: { patchHash } } }) });
     render(<CodingRunWorkbench />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "批准提交" }).disabled).toBe(false));
     fireEvent.click(await screen.findByRole("button", { name: "批准提交" }));
     await waitFor(() => expect(approveRunGate).toHaveBeenCalledWith("verified-unapproved", { gate: "delivery", decision: "approve", expectedPatchHash: patchHash }));
     fireEvent.click(await screen.findByRole("button", { name: "提交到隔离分支" }));

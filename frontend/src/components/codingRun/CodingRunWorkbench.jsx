@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   approveRunGate,
   cancelRun,
@@ -246,7 +246,7 @@ function planItems(value) {
   });
 }
 
-function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeSection: activeSectionProp, onSectionChange }) {
+function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", defaultTargetIsBuiltIn = !config?.targetRepoExplicit, activeSection: activeSectionProp, onSectionChange }) {
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [requirement, setRequirement] = useState("");
@@ -436,13 +436,14 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
     };
   }, [activeRun?.id, ingestEvent, updateRun]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const runId = activeRun?.id;
     if (!runId || !["verified", "awaiting_delivery_approval", "committed"].includes(activeRun.status)) return undefined;
     let disposed = false;
     const generation = runGenerationRef.current;
     const expectedPatchHash = activeRun?.patchSummary?.patchHash || activeRun?.pendingGate?.patchHash || "";
-    setDelivery((current) => current && expectedPatchHash && current.currentPatchHash !== expectedPatchHash ? null : current);
+    setDelivery(null);
+    setPatchText("");
     const isCurrent = () => !disposed && selectedRunIdRef.current === runId && runGenerationRef.current === generation;
     const loadPatchArtifact = () => Promise.resolve()
       .then(() => fetchArtifactContent(runId, "patch.diff"))
@@ -475,6 +476,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
   const additions = delivery?.additions ?? activeRun?.patchSummary?.additions ?? 0;
   const deletions = delivery?.deletions ?? activeRun?.patchSummary?.deletions ?? 0;
   const currentPatchHash = activeRun?.patchSummary?.patchHash || delivery?.currentPatchHash || activeRun?.pendingGate?.patchHash || "";
+  const previewMatchesCurrentPatch = Boolean(delivery?.currentPatchHash && (!activeRun?.patchSummary?.patchHash || delivery.currentPatchHash === activeRun.patchSummary.patchHash));
   const receipt = activeRun?.latestVerificationReceipt || activeRun?.verificationReceipt || delivery?.verificationReceipt || null;
   const pendingGate = activeRun?.pendingGate?.gate || (
     activeRun?.status === "awaiting_plan_approval" ? "plan" : activeRun?.status === "awaiting_delivery_approval" ? "delivery" : null
@@ -529,7 +531,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
     setLoadError("");
     try {
       const payload = { gate, decision };
-      if (gate === "delivery") payload.expectedPatchHash = currentPatchHash;
+      if (gate === "delivery") payload.expectedPatchHash = delivery?.currentPatchHash;
       const response = await approveRunGate(runId, payload);
       const nextRun = runFromResponse(response);
       if (isCurrent() && nextRun?.id === runId) updateRun(nextRun);
@@ -627,7 +629,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
   const targetName = workspace.targetId || activeRun?.targetId || activeRun?.targetPath || config?.targetRepoPath || "Patchboard";
   const targetDisplayName = String(targetName).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Patchboard";
   const commitReady = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status)
-    && deliveryApproved && checklistReady && Boolean(delivery?.canCommit);
+    && previewMatchesCurrentPatch && deliveryApproved && checklistReady && Boolean(delivery?.canCommit);
   const deliveryApprovalRequired = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && !deliveryApproved;
 
   return (
@@ -682,8 +684,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
                   {CANCELABLE_STATUSES.has(activeRun.status) && (
                     <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={cancelActiveRun}>停止运行</button>
                   )}
-                  {commitReady && (
-                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={createIsolatedCommit}>提交到隔离分支</button>
+                  {COMMIT_ELIGIBLE_STATUSES.has(activeRun.status) && (
+                    <button className="button button-primary" type="button" disabled={actionLoading || !commitReady} onClick={createIsolatedCommit}>提交到隔离分支</button>
                   )}
                 </div>
               </header>
@@ -716,7 +718,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
                 <section className="approval-banner approval-banner--delivery" aria-label="提交待确认" role="status">
                   <strong>验证已通过，确认允许创建隔离提交？</strong>
                   <div className="approval-actions">
-                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("delivery")}>批准提交</button>
+                    <button className="button button-primary" type="button" disabled={actionLoading || !previewMatchesCurrentPatch} onClick={() => approveGate("delivery")}>批准提交</button>
                     <button className="button button-secondary" type="button" onClick={() => setTab("changes")}>查看变更</button>
                     <button className="button button-quiet-danger" type="button" disabled={actionLoading} onClick={() => approveGate("delivery", "reject")}>驳回</button>
                   </div>
@@ -726,8 +728,8 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
                 <section className="approval-banner approval-banner--delivery" aria-label="提交待确认">
                   <strong>验证已通过，请确认后创建隔离提交</strong>
                   <div className="approval-actions">
-                    <button className="button button-primary" type="button" disabled={actionLoading} onClick={() => approveGate("delivery")}>批准提交</button>
-                    <button className="button button-primary" type="button" disabled>提交到隔离分支</button>
+                    <button className="button button-primary" type="button" disabled={actionLoading || !previewMatchesCurrentPatch} onClick={() => approveGate("delivery")}>批准提交</button>
+                    <button className="button button-primary" type="button" disabled={!previewMatchesCurrentPatch}>提交到隔离分支</button>
                   </div>
                 </section>
               )}
@@ -828,7 +830,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", activeS
                   />
                   {settingsOpen && (
                     <div className="composer-settings" aria-label="运行设置">
-                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder={`默认：${defaultTargetLabel === "Patchboard" ? "内置 Patchboard" : defaultTargetLabel}`} /></label>
+                      <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder={defaultTargetIsBuiltIn ? "默认：内置 Patchboard" : `默认：${defaultTargetLabel}`} /></label>
                       <label className="check-option"><input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />执行前确认计划</label>
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>
                     </div>

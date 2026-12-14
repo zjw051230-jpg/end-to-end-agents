@@ -8,6 +8,7 @@ const { computeWorkspacePatchState } = require("../tools/diffTool");
 const { createScriptedProvider } = require("../model");
 const { createCodingRunExecutor, buildPublicPatchView } = require("./codingRun");
 const { createRunBudget } = require("./runBudget");
+const { runBoundedAgentLoop } = require("./agentLoop");
 const { previewRunDelivery, commitRunDelivery } = require("../delivery/runDeliveryGate");
 
 const projectRoot = path.resolve(__dirname, "../../../../");
@@ -18,6 +19,26 @@ const brokenSearchLine = "if (filters.q) issues = issues.filter(() => false);";
 const temporaryRoots = new Set();
 
 describe("run budget explore tool sub-budget", () => {
+  it("does not execute provider tool calls on the final Explore turn", async () => {
+    const executeToolCall = vi.fn();
+    const result = await runBoundedAgentLoop({
+      phase: "explore", modelClient: { completeTurn: async () => ({ assistantMessage: { role: "assistant", tool_calls: [{ id: "call-1", function: { name: "read_file", arguments: "{}" } }] } }) },
+      toolRuntime: { getToolSchemas: () => [], executeToolCall }, budget: createRunBudget({ maxExploreTurns: 1 }),
+    });
+    expect(executeToolCall).not.toHaveBeenCalled();
+    expect(result.errorCode).toBe("BUDGET_EXHAUSTED");
+  });
+
+  it("returns global exhaustion when the final Explore tool call also exhausts the global tool budget", async () => {
+    let tick = 0;
+    const budget = createRunBudget({ maxExploreTurns: 1, maxToolCalls: 1, maxExploreToolCalls: 1, nowImpl: () => tick++ });
+    budget.recordToolCall("coding");
+    const result = await runBoundedAgentLoop({
+      phase: "explore", modelClient: { completeTurn: async () => ({ assistantMessage: { role: "assistant", tool_calls: [{ id: "call-1", function: { name: "read_file", arguments: "{}" } }] } }) },
+      toolRuntime: { getToolSchemas: () => [], executeToolCall: vi.fn() }, budget,
+    });
+    expect(result.errorCode).toBe("BUDGET_EXHAUSTED");
+  });
   it("tracks Explore calls, derives a safe default, and honors explicit limits", () => {
     const derived = createRunBudget({ maxToolCalls: 50 });
     expect(derived.limits.maxExploreToolCalls).toBe(16);
