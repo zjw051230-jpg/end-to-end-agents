@@ -152,9 +152,9 @@ function AblationComparison({ comparison }) {
       <div className="eval-table-scroll" role="region" aria-label="方案对比表" tabIndex="0">
         <table className="eval-table eval-ablation-table">
           <thead><tr>
-            <th scope="col">Arm</th><th scope="col">Pass@1</th><th scope="col">pass^k</th>
-            <th scope="col">First-patch</th><th scope="col">Repair rate</th><th scope="col">Median / P95</th>
-            <th scope="col">Tokens / success</th><th scope="col">Avg tools</th>
+            <th scope="col">方案</th><th scope="col">Pass@1</th><th scope="col">pass^k</th>
+            <th scope="col">首轮通过</th><th scope="col">自修复率</th><th scope="col">中位 / P95</th>
+            <th scope="col">单成功 Token</th><th scope="col">平均工具</th>
           </tr></thead>
           <tbody>
             {comparison.map((entry) => {

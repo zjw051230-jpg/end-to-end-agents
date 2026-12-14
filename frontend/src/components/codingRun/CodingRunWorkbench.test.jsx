@@ -358,6 +358,53 @@ describe("CodingRunWorkbench", () => {
     expect(screen.getByLabelText("目标仓库").placeholder).toBe("默认：Patchboard");
   });
 
+  test("autonomous target explicitness takes precedence over the legacy flag", () => {
+    expect(getTargetLabel({ autonomousTargetExplicit: false, targetRepoExplicit: true, targetRepoPath: "/legacy/conduit-realworld-example-app" }, "autonomous")).toBe("Patchboard");
+    expect(getTargetLabel({ autonomousTargetExplicit: true, targetRepoExplicit: false, targetRepoPath: "/workspace/demo" }, "autonomous")).toBe("demo");
+  });
+
+  test.each([
+    ["TARGET_REPO_NOT_FOUND", "未找到目标代码仓库，请在运行设置中切换为「内置 Patchboard」或检查本地路径是否存在。", true],
+    ["MODEL_RATE_LIMITED", "模型 API 触发限流或额度上限（429），请稍后重试或检查模型套餐用量。", false],
+  ])("failed run %s shows a diagnostic and retries from the composer", async (code, diagnosis, opensSettings) => {
+    render(<CodingRunWorkbench />);
+    submitAutonomousRun.mockResolvedValueOnce({ run: createRun({
+      id: `failed-${code}`, status: "failed", plan: null, requirement: "修复任务列表分页", error: { code, message: "upstream detail" },
+    }) });
+    fireEvent.change(screen.getByLabelText("Autonomous requirement"), { target: { value: "修复任务列表分页" } });
+    fireEvent.click(screen.getByRole("button", { name: "开始执行" }));
+    expect(await screen.findByRole("alert", { name: "运行失败诊断" })).toBeTruthy();
+    expect(screen.getByText(diagnosis)).toBeTruthy();
+    expect(screen.getByText("upstream detail")).toBeTruthy();
+    expect(screen.queryByText("正在探索代码库并制定实施计划…")).toBeNull();
+    expect(document.querySelector(".run-progress-step--current")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "修改配置并重试" }));
+    expect(screen.getByLabelText("Autonomous requirement").value).toBe("修复任务列表分页");
+    if (opensSettings) {
+      expect(screen.getByLabelText("运行设置")).toBeTruthy();
+      expect(screen.getByLabelText("目标仓库")).toBeTruthy();
+    }
+  });
+
+  test("built-in Patchboard target preset clears a custom target path", async () => {
+    render(<CodingRunWorkbench config={{ availableTargets: [{ id: "demo", name: "Demo", path: "/workspace/demo" }] }} />);
+    fireEvent.click(screen.getByRole("button", { name: /运行设置/ }));
+    fireEvent.change(screen.getByLabelText("目标仓库"), { target: { value: "/tmp/custom-repo" } });
+    fireEvent.click(screen.getByRole("button", { name: "内置 Patchboard" }));
+    expect(screen.getByLabelText("目标仓库").value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Demo" }));
+    expect(screen.getByLabelText("目标仓库").value).toBe("/workspace/demo");
+  });
+
+  test("renders plan scope assumptions and out of scope items", async () => {
+    fetchTasks.mockResolvedValue({ tasks: [createRun({ id: "scoped-plan", plan: { summary: "范围清晰", assumptions: ["沿用现有 API"], outOfScope: ["不调整权限模型"] } })] });
+    render(<CodingRunWorkbench />);
+    expect(await screen.findByText("范围约定")).toBeTruthy();
+    expect(screen.getByText("沿用现有 API")).toBeTruthy();
+    expect(screen.getByText("暂不修改")).toBeTruthy();
+    expect(screen.getByText("不调整权限模型")).toBeTruthy();
+  });
+
   test.each(["pending", "failed"])("F5 forces Legacy execution mode when config is %s", async (configState) => {
     if (configState === "pending") fetchConfig.mockReturnValue(new Promise(() => {}));
     else fetchConfig.mockRejectedValue(new Error("config request failed"));
@@ -692,6 +739,14 @@ describe("CodingRunWorkbench", () => {
     const markerIndex = rows.findIndex((row) => row.textContent.includes("No newline at end of file"));
     expect(changeIndex).toBeGreaterThan(-1);
     expect(markerIndex).toBeGreaterThan(changeIndex);
+  });
+
+  test("empty diff shows only its empty state without view toggles or totals", () => {
+    render(<UnifiedDiffView changedFiles={["src/empty.js"]} />);
+    expect(screen.getByText("暂无代码变更")).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "统一视图" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "双栏视图" })).toBeNull();
+    expect(screen.queryByLabelText("0 additions and 0 deletions")).toBeNull();
   });
 
   test("F8 derives diff toolbar totals from parsed hunks including triple-sign source lines", () => {

@@ -1715,6 +1715,16 @@ body,
 .run-progress-step--current > span { color: white; background: var(--accent); }
 .run-progress-step--complete { color: var(--success); }
 .run-progress-step--complete > span { color: white; background: var(--success); }
+.run-progress-step--failed { color: var(--failure); }
+.run-progress-step--failed > span { color: white; background: var(--failure); }
+.run-error-callout { display: flex; justify-content: space-between; gap: 18px; align-items: center; padding: 15px 17px; margin: 0 0 18px; border: 1px solid #fecaca; border-left: 4px solid var(--failure); border-radius: 9px; background: #fff7f7; }
+.run-error-callout h2 { margin: 0 0 5px; color: #991b1b; font-size: 15px; }
+.run-error-callout p { margin: 0; color: #7f1d1d; font-size: 13px; line-height: 1.5; }
+.run-error-callout small { display: block; margin-top: 6px; color: #7c2d2d; font-size: 12px; overflow-wrap: anywhere; }
+.target-presets { display: flex; flex-basis: 100%; flex-wrap: wrap; gap: 7px; align-items: center; }
+.target-preset { padding: 6px 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 999px; font-size: 12px; cursor: pointer; }
+.target-preset:hover, .target-preset.active { color: var(--accent); background: #eff6ff; border-color: #bfdbfe; }
+.target-preset-hint { color: var(--subtle); font-size: 12px; }
 .button { padding: 8px 12px; border-radius: 7px; font-size: 13px; font-weight: 550; }
 .button-primary { color: white; background: var(--accent); border-color: var(--accent); }
 .button-primary:hover:not(:disabled) { color: white; background: #1d4ed8; border-color: #1d4ed8; }

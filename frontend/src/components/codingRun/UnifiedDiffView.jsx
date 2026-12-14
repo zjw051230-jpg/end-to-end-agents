@@ -187,11 +187,13 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
     });
   }, [sections, changedFiles, additions, deletions]);
   const visibleSections = sections.filter((section) => !selectedPath || section.path === selectedPath);
+  const hasVisibleChanges = visibleSections.some((section) => section.lines.length > 0);
   const totalAdditions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.additions, 0) : Number(additions) || 0;
   const totalDeletions = sections.length > 0 ? sections.reduce((sum, section) => sum + section.deletions, 0) : Number(deletions) || 0;
 
   return (
     <section className="diff-view" aria-label="代码差异">
+      {!hasVisibleChanges ? <p className="diff-empty">暂无代码变更</p> : <>
       <div className="diff-toolbar">
         <div className="diff-file-filters" role="group" aria-label="文件筛选">
           {files.length > 0 && (
@@ -245,9 +247,7 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
         </div>
       </div>
 
-      {visibleSections.length === 0 || visibleSections.every((section) => section.lines.length === 0) ? (
-        <p className="diff-empty">暂无代码变更</p>
-      ) : (
+      {(
         <div className="diff-sections">
           {visibleSections.map((section) => (
             <section className="diff-file" key={section.path} aria-label={`文件差异：${section.path}`}>
@@ -286,6 +286,7 @@ function UnifiedDiffView({ patchText = "", changedFiles = [], additions = 0, del
           ))}
         </div>
       )}
+      </>}
     </section>
   );
 }

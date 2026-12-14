@@ -200,34 +200,43 @@ function eventTone(type) {
 
 function eventLabel(event) {
   const payload = event?.payload || {};
+  const toolName = payload.tool || payload.name || "工具";
+  const argument = payload.path || payload.filePath || payload.query || payload.command || payload.input || payload.args?.path || payload.args?.query || "";
+  const detail = argument ? ` ${toolName === "search_code" && payload.query ? `"${String(argument)}"` : String(argument)}` : "";
   switch (event?.type) {
     case "tool.completed":
-      return `${payload.tool || "工具调用"} · ${payload.summary || payload.status || "已完成"}`;
-    case "tool.started":
-      return `${payload.tool || "工具调用"} 已开始`;
+    case "tool.started": {
+      const toolLabels = { read_file: "读取文件", search_code: "搜索代码", edit_file: "修改文件", write_file: "新建文件", run_tests: "运行测试", run_command: "运行命令" };
+      const label = toolLabels[toolName] || toolName;
+      return `${label}${detail}${event.type === "tool.completed" ? ` · ${payload.summary || payload.status || "已完成"}` : ""}`;
+    }
     case "approval.requested":
       return payload.gate === "delivery" ? "等待确认提交" : "等待确认计划";
     case "approval.granted":
-      return payload.gate === "delivery" ? "已批准提交" : "已批准计划";
+      return payload.gate === "delivery" ? "已批准提交" : "计划已通过确认";
     case "approval.rejected":
       return payload.gate === "delivery" ? "已驳回提交" : "已驳回计划";
     case "verification.started":
       return "自动验证已开始";
     case "verification.completed":
-      return "验证结果已记录";
+      return payload.passed === true || payload.receipt?.passed === true ? "验证通过" : "验证结果已记录";
     case "repair.started":
       return "开始新一轮修复";
     case "patch.updated":
       return "代码变更已更新";
     case "run.verified":
       return "验证通过";
+    case "plan.created":
+      return "已生成执行计划";
     case "run.committed":
       return "已创建隔离提交";
     case "run.failed":
     case "run.stalled":
-      return payload.error?.message || payload.error?.reason || payload.message || "运行失败";
+      return payload.error?.code === "MODEL_RATE_LIMITED" ? "模型限流或额度上限" : payload.error?.message || payload.error?.reason || payload.message || "运行失败";
     case "run.cancelled":
       return "运行已取消";
+    case "run.interrupted":
+      return "运行已中断";
     default:
       return "运行状态已更新";
   }
@@ -242,9 +251,18 @@ function planItems(value) {
   if (!Array.isArray(value)) return value ? [String(value)] : [];
   return value.map((item) => {
     if (typeof item === "string") return item;
-    return item?.title || item?.description || item?.summary || item?.path || JSON.stringify(item);
+    return item?.title || item?.description || item?.summary || item?.text || item?.name || item?.path || Object.values(item || {}).filter((entry) => typeof entry === "string" || typeof entry === "number").join(" · ") || "";
   });
 }
+
+const failureDiagnosis = {
+  TARGET_REPO_NOT_FOUND: "未找到目标代码仓库，请在运行设置中切换为「内置 Patchboard」或检查本地路径是否存在。",
+  MODEL_RATE_LIMITED: "模型 API 触发限流或额度上限（429），请稍后重试或检查模型套餐用量。",
+  MODEL_TIMEOUT: "模型响应超时，可点击下方按钮重试或缩小单次需求范围。",
+  BUDGET_EXHAUSTED: "已达到本次运行的轮次或工具调用上限，建议将大需求拆分为更聚焦的步骤后重试。",
+  AGENT_LOOP_STALLED: "检测到执行陷入重复循环已自动停止，可调整需求描述后重试。",
+};
+const TERMINAL_FAILURES = new Set(["failed", "stalled", "cancelled", "interrupted"]);
 
 function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", defaultTargetIsBuiltIn = !config?.targetRepoExplicit, activeSection: activeSectionProp, onSectionChange }) {
   const [runs, setRuns] = useState([]);
@@ -263,6 +281,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const [submitting, setSubmitting] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const requirementRef = useRef(null);
   const activeSection = activeSectionProp ?? localSection;
   const setActiveSection = onSectionChange ?? setLocalSection;
@@ -273,6 +292,15 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const lastEventSeqRef = useRef(0);
   const runGenerationRef = useRef(0);
   const submittingRef = useRef(false);
+
+  useEffect(() => {
+    if (!activeRun?.id || !["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status)) return undefined;
+    const started = Date.parse(activeRun.startedAt || activeRun.createdAt) || Date.now();
+    const updateElapsed = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeRun?.id, activeRun?.status, activeRun?.startedAt, activeRun?.createdAt]);
 
   const updateRun = useCallback((incoming) => {
     const next = runFromResponse(incoming);
@@ -485,7 +513,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const checklistReady = Boolean(delivery?.checklist?.ready);
   const activityItems = useMemo(() => events.filter((event) => [
     "tool.started", "tool.completed", "approval.requested", "approval.granted", "approval.rejected", "verification.started",
-    "verification.completed", "repair.started", "patch.updated", "run.verified", "run.committed", "run.stalled", "run.failed", "run.cancelled",
+    "plan.created", "verification.completed", "repair.started", "patch.updated", "run.verified", "run.committed", "run.stalled", "run.failed", "run.cancelled", "run.interrupted",
   ].includes(event.type)).slice(-30).reverse(), [events]);
 
   async function submitRun(event) {
@@ -616,6 +644,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   ];
 
   const stages = ["探索代码", "生成计划", "修改代码", "自动验证"];
+  const terminalFailure = TERMINAL_FAILURES.has(activeRun?.status);
   const completedStage = activeRun?.status === "verified" || ["committed", "pr_created"].includes(activeRun?.status)
     ? 4
     : activeRun?.patchSummary || ["verifying", "repairing"].includes(activeRun?.status)
@@ -631,6 +660,23 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
   const commitReady = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status)
     && previewMatchesCurrentPatch && deliveryApproved && checklistReady && Boolean(delivery?.canCommit);
   const deliveryApprovalRequired = COMMIT_ELIGIBLE_STATUSES.has(activeRun?.status) && !deliveryApproved;
+  const availableExternalTargets = (Array.isArray(config?.availableTargets) ? config.availableTargets : [])
+    .map((target) => typeof target === "string" ? { label: target, path: target } : target)
+    .filter((target) => target && (target.path || target.targetPath || target.targetRepoPath || target.repoPath || target.id))
+    .filter((target) => !target.builtIn && target.id !== "patchboard" && target.path !== "builtin:patchboard");
+
+  function retryFailedRun() {
+    const failedRequirement = activeRun?.requirement || "";
+    setActiveRun(null);
+    activeRunRef.current = null;
+    selectedRunIdRef.current = null;
+    setRequirement(failedRequirement);
+    setSelectedStarter("");
+    setSettingsOpen(activeRun?.error?.code === "TARGET_REPO_NOT_FOUND");
+    setLoadError("");
+    setTab("plan");
+    window.requestAnimationFrame(() => requirementRef.current?.focus());
+  }
 
   return (
     <main className="coding-workbench">
@@ -695,12 +741,13 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                 {changedFiles.length > 0 && <><span aria-hidden="true">·</span><span><b className="diff-addition-count">+{formatCount(additions)}</b> / <b className="diff-deletion-count">−{formatCount(deletions)}</b></span></>}
                 {Number(runUsage.turns) > 0 && <><span aria-hidden="true">·</span><span>{formatCount(runUsage.turns)} 轮</span></>}
                 {Number(runUsage.totalTokens) > 0 && <><span aria-hidden="true">·</span><span>{formatCount(runUsage.totalTokens)} tokens</span></>}
+                {["running", "queued", "verifying", "repairing", "preview_ready"].includes(activeRun.status) && <><span aria-hidden="true">·</span><span aria-live="polite">已运行 {elapsedSeconds}s</span></>}
               </p>
 
               <ol className="run-progress" aria-label="任务进度">
                 {stages.map((stage, index) => {
                   const stageNumber = index + 1;
-                  const state = stageNumber < completedStage ? "complete" : stageNumber === completedStage && completedStage < stages.length ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
+                  const state = terminalFailure && stageNumber === completedStage ? "failed" : stageNumber < completedStage ? "complete" : !terminalFailure && stageNumber === completedStage && completedStage < stages.length ? "current" : stageNumber <= completedStage ? "complete" : "upcoming";
                   return <li className={"run-progress-step run-progress-step--" + state} key={stage}><span>{stageNumber}</span>{stage}</li>;
                 })}
               </ol>
@@ -751,16 +798,23 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
               <div className="artifact-tab-panel">
                 {tab === "plan" && (
                   <div className="overview-content">
+                    {terminalFailure && <section className="run-error-callout" role="alert" aria-label="运行失败诊断">
+                      <div><h2>运行未完成</h2><p>{failureDiagnosis[activeRun.error?.code] || "运行未能完成，请查看下方错误详情后重试。"}</p>
+                        {(activeRun.error?.message || activeRun.error?.reason) && <small>{activeRun.error.message || activeRun.error.reason}</small>}
+                      </div><button className="button button-primary" type="button" onClick={retryFailedRun}>修改配置并重试</button>
+                    </section>}
                     <section className="plan-artifact" aria-label="执行计划">
                       {activeRun.plan ? (
                         <>
                           <div className="plan-summary-block"><h2>{activeRun.plan.summary || "实施计划"}</h2></div>
+                          {planItems(activeRun.plan.assumptions).length > 0 && <div className="plan-section"><h3>范围约定</h3><ul>{planItems(activeRun.plan.assumptions).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
+                          {planItems(activeRun.plan.outOfScope).length > 0 && <div className="plan-section"><h3>暂不修改</h3><ul>{planItems(activeRun.plan.outOfScope).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
                           {planItems(activeRun.plan.steps).length > 0 && <div className="plan-section"><h3>实施步骤</h3><ol className="plan-steps">{planItems(activeRun.plan.steps).map((step, index) => <li key={index + "-" + step}>{step}</li>)}</ol></div>}
                           {planItems(activeRun.plan.candidateFiles).length > 0 && <div className="plan-section"><h3>涉及文件</h3><ul className="plan-inline-files">{planItems(activeRun.plan.candidateFiles).map((file) => <li key={file}><code>{file}</code></li>)}</ul></div>}
                           {planItems(activeRun.plan.verificationStrategy).length > 0 && <div className="plan-section"><h3>验证方式</h3><ul>{planItems(activeRun.plan.verificationStrategy).map((item, index) => <li key={index + "-" + item}>{item}</li>)}</ul></div>}
                           {planItems(activeRun.plan.risks).length > 0 && <div className="plan-section"><h3>风险</h3><ul className="risk-list">{planItems(activeRun.plan.risks).map((risk, index) => <li key={index + "-" + risk}>{risk}</li>)}</ul></div>}
                         </>
-                      ) : <p className="muted-copy">{activeRun.status === "queued" ? "任务已排队，等待开始…" : "正在探索代码库并制定实施计划…"}</p>}
+                      ) : terminalFailure ? null : <p className="muted-copy">{activeRun.status === "queued" ? "任务已排队，等待开始…" : "正在探索代码库并制定实施计划…"}</p>}
                     </section>
 
                     <section className="activity-content" aria-label="执行动态">
@@ -770,7 +824,7 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                           {activityItems.map((event, index) => (
                             <li className={"activity-event activity-event--" + eventTone(event.type)} key={(event.seq || event.timestamp || "event") + "-" + index}>
                               <span className="activity-marker" aria-hidden="true" />
-                              <div><strong>{eventLabel(event)}</strong><time>{event.timestamp ? new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}</time></div>
+                              <div><strong>{eventLabel(event)}</strong><time>{event.timestamp ? new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""}</time></div>
                             </li>
                           ))}
                         </ol>
@@ -830,6 +884,15 @@ function CodingRunWorkbench({ config, defaultTargetLabel = "Patchboard", default
                   />
                   {settingsOpen && (
                     <div className="composer-settings" aria-label="运行设置">
+                      <div className="target-presets" role="group" aria-label="预设目标仓库">
+                        <button className={!targetPath ? "target-preset active" : "target-preset"} type="button" onClick={() => setTargetPath("")}>内置 Patchboard</button>
+                        {availableExternalTargets.map((target, index) => {
+                          const path = target.path || target.targetPath || target.targetRepoPath || target.repoPath || target.id;
+                          const label = target.label || target.name || target.id || path;
+                          return <button className={targetPath === path ? "target-preset active" : "target-preset"} key={`${path}-${index}`} type="button" onClick={() => setTargetPath(path)}>{label}</button>;
+                        })}
+                        <span className="target-preset-hint">自定义路径</span>
+                      </div>
                       <label className="target-path-field" htmlFor="target-path"><span>目标仓库</span><input id="target-path" value={targetPath} onChange={(event) => setTargetPath(event.target.value)} placeholder={defaultTargetIsBuiltIn ? "默认：内置 Patchboard" : `默认：${defaultTargetLabel}`} /></label>
                       <label className="check-option"><input type="checkbox" checked={requirePlanApproval} onChange={(event) => setRequirePlanApproval(event.target.checked)} />执行前确认计划</label>
                       <label className="check-option"><input type="checkbox" checked={requireDeliveryApproval} onChange={(event) => setRequireDeliveryApproval(event.target.checked)} />提交前确认变更</label>

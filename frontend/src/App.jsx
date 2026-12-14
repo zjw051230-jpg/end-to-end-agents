@@ -44,7 +44,8 @@ function createEmptyRemoteApproval() {
 
 function getTargetLabel(config, workspaceView = "autonomous") {
   const target = config?.targetRepoPath || config?.repoPath;
-  if (workspaceView === "autonomous" && config?.targetRepoExplicit !== true) return "Patchboard";
+  const autonomousTargetExplicit = config?.autonomousTargetExplicit ?? config?.targetRepoExplicit;
+  if (workspaceView === "autonomous" && autonomousTargetExplicit !== true) return "Patchboard";
   if (!target) return "Target not configured";
   return String(target).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "Target repository";
 }
@@ -313,7 +314,7 @@ function App() {
       </header>
 
       {activeWorkspaceView === "autonomous" ? (
-        <CodingRunWorkbench config={config} defaultTargetLabel={getTargetLabel(config, "autonomous")} defaultTargetIsBuiltIn={!config?.targetRepoExplicit} activeSection={studioSection} onSectionChange={setStudioSection} />
+        <CodingRunWorkbench config={config} defaultTargetLabel={getTargetLabel(config, "autonomous")} defaultTargetIsBuiltIn={!(config?.autonomousTargetExplicit ?? config?.targetRepoExplicit)} activeSection={studioSection} onSectionChange={setStudioSection} />
       ) : (
         <main className="mission-shell">
           <section className="mission-hero">

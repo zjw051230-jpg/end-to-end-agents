@@ -83,6 +83,10 @@ function TraceWaterfallPanel({ run }) {
   const records = useMemo(() => spanRecords(run), [run]);
   const longestDuration = Math.max(0, ...records.map((record) => record.durationMs));
 
+  if (number(usage.turns) === 0 && records.length === 0) {
+    return <section className="trace-panel" aria-label="运行耗时与用量"><p className="trace-empty">本次运行尚未发起模型调用</p></section>;
+  }
+
   return (
     <section className="trace-panel" aria-label="运行耗时与用量">
       <section className="trace-summary" aria-labelledby="trace-summary-title">
